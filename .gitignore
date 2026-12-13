@@ -1,3 +1,4 @@
 output.txt
 *.o
 *.uaem
+Source/obj-*
