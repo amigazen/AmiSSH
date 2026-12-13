@@ -23,12 +23,13 @@ python3 scripts/lib_emu_test.py            # library API on m68krun + host sshd
 ## Usage (Amiga)
 
 ```
-SSH DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K,K=KNOWNHOSTS/K,V=VERBOSE/S,CMD/F
+SSH DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K,K=KNOWNHOSTS/K,V=VERBOSE/S,REV=REVERSE/S,CMD/F
 ```
 
 ```
 SSH tim@host.example.com          interactive shell in this Shell window
 SSH host P=2222 V                 another port, verbose protocol log
+SSH host REV                      reverse video (SGR 7 as the SGR 0 default)
 SSH host CMD uname -a             run one command, output to stdout
 ```
 
@@ -44,9 +45,22 @@ SSH host CMD uname -a             run one command, output to stdout
 - **Authentication order:** public key, then keyboard-interactive, then
   password.
 - **In a session:** Ctrl-C goes to the remote side. Type `~.` at the start of
-  a line to disconnect, or send Ctrl-F to the SSH process. Backspace sends
+  a line to disconnect. Ctrl-C, Ctrl-D and Ctrl-E are sent to the remote
+  (CON: delivers them as break signals, not bytes). Ctrl-F hangs up locally.
+  The window close gadget (and Ctrl-\\) ends the session and returns to the
+  Shell; the window stays open. Zoom and size gadgets re-query the window
+  and send `window-change`. Right-Amiga-V pastes `clipboard.device` FTXT.
+  OSC 52 copies into the clip. When the remote enables xterm mouse
+  tracking, the console reports `RAWMOUSE` and the filter turns that
+  into X10 or SGR 1006 reports.
+  Reverse video is skipped on AUX/serial consoles. Backspace sends
   DEL and Del sends `ESC[3~`. Shift+cursor keys send Page Up/Down and
   Home/End. F1-F10 send xterm codes, and Help sends `ESC[28~`.
+- **Reverse:** `REV` sets text pen 0 on cell pen 1 (`CSI 41;30m`), window
+  background pen 1 (`CSI >1m`), homes and erases so the whole window fills,
+  then records that as the default with `CSI s` (aSDSS). The session
+  restores pens 1-on-0 on exit. Use this when the Shell is dark-on-light
+  and the remote assumes a dark terminal.
 
 ## What works (v0.1)
 
@@ -57,11 +71,10 @@ SSH host CMD uname -a             run one command, output to stdout
 | Ciphers | aes128-gcm@openssh.com, aes256-gcm@openssh.com |
 | User auth | publickey (ECDSA P-256, RSA), keyboard-interactive, password |
 | Session | shell with pty-req (window size, resize events), exec, exit status |
-| Terminal | xterm-to-Amiga-console filter: UTF-8 to Latin-1, line drawing, colour mapping; see `Source/term/vtfilter.c` for the list |
+| Terminal | xterm-to-Amiga-console filter: UTF-8 to Latin-1, line drawing, colour mapping, DECSTBM, cursor save/restore, VPA, OSC 52, xterm mouse; see `Source/term/vtfilter.c` for the list |
 
 Not yet (DESIGN.md milestones 6 and 7): Ed25519 keys (host and user),
-passphrase-protected keys, aes-ctr with ETM MACs, zlib, scroll regions
-(DECSTBM) in the terminal filter, SFTP.
+passphrase-protected keys, aes-ctr with ETM MACs, zlib, SFTP.
 
 ## Layout
 

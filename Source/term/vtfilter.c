@@ -16,10 +16,13 @@
  *   CSI ?25 h/l            -> CSI " p" / CSI "0 p"  (cursor on/off)
  *   CSI ?1 h/l             -> DECCKM flag for the keymap
  *   CSI ?1049/47/1047 h/l  -> clear the screen (no alternate screen)
+ *   CSI t;b r (DECSTBM)    -> track region; IL/DL at the edges to scroll
+ *   ESC 7/8, CSI s/u       -> save/restore via CUP (CSI s is aSDSS here)
+ *   CSI n d (VPA)          -> CUP n;col
+ *   SGR 30-37 on 4/2 pens  -> nearest of the pens that exist
+ *   CSI ?9/1000/1002/1003/1006 -> xterm mouse; aSRE class 2
+ *   OSC 52 ; c ; b64 BEL   -> clipboard write (titles OSC 0/2 dropped)
  *   OSC ... BEL/ST, unknown CSI/ESC sequences -> swallowed whole
- *
- * Not yet: scroll regions (DECSTBM), save/restore cursor, VPA.  A cell-grid
- * emulator would do these properly (milestone 7).
  */
 #include <string.h>
 
@@ -35,6 +38,13 @@ vt_init(struct vt *v, vt_emit_fn emit, void *ctx)
     memset(v, 0, sizeof(*v));
     v->emit = emit;
     v->ctx = ctx;
+    v->npens = 8;
+    v->rows = 24;
+    v->cols = 80;
+    v->st = 1;
+    v->sb = 24;
+    v->row = 1;
+    v->col = 1;
 }
 
 void
@@ -73,6 +83,172 @@ put_num(struct vt *v, unsigned long n)
     } while (n > 0);
     while (i > 0)
         put(v, (unsigned char)d[--i]);
+}
+
+static void
+cup(struct vt *v, unsigned long r, unsigned long c)
+{
+    if (r < 1)
+        r = 1;
+    if (c < 1)
+        c = 1;
+    if (r > v->rows)
+        r = v->rows;
+    if (c > v->cols)
+        c = v->cols;
+    v->row = r;
+    v->col = c;
+    put(v, CSI_8);
+    put_num(v, r);
+    put(v, ';');
+    put_num(v, c);
+    put(v, 'H');
+}
+
+static int
+full_region(struct vt *v)
+{
+    return v->st == 1 && v->sb == v->rows;
+}
+
+static void
+scroll_up(struct vt *v)
+{
+    put(v, CSI_8);
+    put_num(v, v->st);
+    put(v, 'H');
+    put(v, CSI_8);
+    put(v, 'M');
+    put(v, CSI_8);
+    put_num(v, v->sb);
+    put(v, 'H');
+    put(v, CSI_8);
+    put(v, 'L');
+    cup(v, v->sb, v->col);
+}
+
+static void
+scroll_down(struct vt *v)
+{
+    put(v, CSI_8);
+    put_num(v, v->st);
+    put(v, 'H');
+    put(v, CSI_8);
+    put(v, 'L');
+    if (v->sb < v->rows) {
+        put(v, CSI_8);
+        put_num(v, v->sb + 1);
+        put(v, 'H');
+        put(v, CSI_8);
+        put(v, 'M');
+    }
+    cup(v, v->st, v->col);
+}
+
+static void
+index_down(struct vt *v)
+{
+    if (v->row < v->sb) {
+        v->row++;
+        if (full_region(v))
+            put(v, '\n');
+        else
+            cup(v, v->row, v->col);
+        return;
+    }
+    if (full_region(v)) {
+        put(v, '\n');
+        return;
+    }
+    scroll_up(v);
+}
+
+static void
+index_up(struct vt *v)
+{
+    if (v->row > v->st) {
+        v->row--;
+        cup(v, v->row, v->col);
+        return;
+    }
+    if (full_region(v)) {
+        put(v, 0x1B);
+        put(v, 'M');
+        return;
+    }
+    scroll_down(v);
+}
+
+static void
+note_char(struct vt *v)
+{
+    if (v->col < v->cols)
+        v->col++;
+}
+
+static void
+mouse_sre(struct vt *v, int on)
+{
+    put(v, CSI_8);
+    puts_(v, on ? "2;4{" : "2;4}");
+}
+
+static int
+b64val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return c - 'A';
+    if (c >= 'a' && c <= 'z')
+        return c - 'a' + 26;
+    if (c >= '0' && c <= '9')
+        return c - '0' + 52;
+    if (c == '+')
+        return 62;
+    if (c == '/')
+        return 63;
+    return -1;
+}
+
+static void
+osc_dispatch(struct vt *v)
+{
+    unsigned char out[384];
+    unsigned long i, o, n, acc, bits;
+    int d;
+    unsigned char c;
+
+    n = (unsigned long)v->oscn;
+    if (n < 3 || v->osc[0] != '5' || v->osc[1] != '2' || v->osc[2] != ';')
+        return;
+    if (v->clip == NULL)
+        return;
+    i = 3;
+    while (i < n && v->osc[i] != ';')
+        i++;
+    if (i >= n || v->osc[i] != ';')
+        return;
+    i++;
+    if (i < n && v->osc[i] == '?')
+        return;                               /* query: ignore */
+    o = 0;
+    acc = 0;
+    bits = 0;
+    for (; i < n; i++) {
+        c = (unsigned char)v->osc[i];
+        if (c == '=')
+            break;
+        d = b64val(c);
+        if (d < 0)
+            continue;
+        acc = (acc << 6) | (unsigned long)d;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o < sizeof(out))
+                out[o++] = (unsigned char)((acc >> bits) & 0xFF);
+        }
+    }
+    v->clip(v->ctx, out, o);
 }
 
 /* ---- characters ---------------------------------------------------- */
@@ -223,7 +399,21 @@ sgr(struct vt *v)
             c -= 60;
         } else if (c == 21) {
             c = 22;
-        } else if (!(c <= 8 || (c >= 22 && c <= 28)
+        }
+        if (v->npens <= 4) {
+            if (c >= 30 && c <= 37) {
+                if (v->npens == 2)
+                    c = (c == 37 || c == 36) ? 30 : 31;
+                else
+                    c = 30 + (unsigned char)"\x01\x03\x02\x03\x03\x03\x02\x02"[c - 30];
+            } else if (c >= 40 && c <= 47) {
+                if (v->npens == 2)
+                    c = (c == 40) ? 40 : 41;
+                else
+                    c = 40 + (unsigned char)"\x01\x03\x02\x03\x03\x03\x02\x02"[c - 40];
+            }
+        }
+        if (!(c <= 8 || (c >= 22 && c <= 28)
                 || (c >= 30 && c <= 37) || c == 39
                 || (c >= 40 && c <= 47) || c == 49)) {
             continue;
@@ -252,6 +442,19 @@ csi_private(struct vt *v, unsigned char final)
         switch (p[i]) {
         case 1:
             v->app_cursor = set;
+            break;
+        case 9:
+        case 1000:
+        case 1002:
+        case 1003:
+            if (set)
+                v->mouse = (int)p[i];
+            else if (v->mouse == (int)p[i] || p[i] == 1000)
+                v->mouse = 0;
+            mouse_sre(v, v->mouse != 0);
+            break;
+        case 1006:
+            v->mouse_sgr = set;
             break;
         case 7:
             put(v, CSI_8);
@@ -290,6 +493,59 @@ csi_dispatch(struct vt *v, unsigned char final)
     case '@': case 'A': case 'B': case 'C': case 'D': case 'E': case 'F':
     case 'H': case 'J': case 'K': case 'L': case 'M': case 'P': case 'S':
     case 'T': case 'f': case 'Z':
+        n = params(v->par, v->plen, p, 4);
+        if (p[0] == 0)
+            p[0] = 1;
+        if (final == 'A') {
+            v->row = v->row > p[0] ? v->row - p[0] : 1;
+        } else if (final == 'B' || final == 'E') {
+            v->row += p[0];
+            if (v->row > v->rows)
+                v->row = v->rows;
+            if (final == 'E')
+                v->col = 1;
+        } else if (final == 'C') {
+            v->col += p[0];
+            if (v->col > v->cols)
+                v->col = v->cols;
+        } else if (final == 'D') {
+            v->col = v->col > p[0] ? v->col - p[0] : 1;
+        } else if (final == 'F') {
+            v->row = v->row > p[0] ? v->row - p[0] : 1;
+            v->col = 1;
+        } else if (final == 'H' || final == 'f') {
+            if (n < 2 || p[1] == 0)
+                p[1] = 1;
+            v->row = p[0];
+            v->col = p[1];
+            if (v->row > v->rows)
+                v->row = v->rows;
+            if (v->col > v->cols)
+                v->col = v->cols;
+        }
+        if ((final == 'S' || final == 'T') && !full_region(v)) {
+            while (p[0]-- > 0) {
+                if (final == 'S')
+                    scroll_up(v);
+                else
+                    scroll_down(v);
+            }
+            return;
+        }
+        if ((final == 'L' || final == 'M') && !full_region(v)
+                && v->sb < v->rows) {
+            put(v, CSI_8);
+            for (n = 0; n < v->plen; n++)
+                put(v, (unsigned char)v->par[n]);
+            put(v, final);
+            put(v, CSI_8);
+            put_num(v, v->sb + 1);
+            put(v, 'H');
+            put(v, CSI_8);
+            put(v, (unsigned char)(final == 'L' ? 'M' : 'L'));
+            cup(v, v->row, v->col);
+            return;
+        }
         put(v, CSI_8);
         for (n = 0; n < v->plen; n++)
             put(v, (unsigned char)v->par[n]);
@@ -301,12 +557,46 @@ csi_dispatch(struct vt *v, unsigned char final)
     case 'G':
     case '`':                                 /* HPA = CHA */
         params(v->par, v->plen, p, 4);
+        if (p[0] == 0)
+            p[0] = 1;
+        v->col = p[0];
+        if (v->col > v->cols)
+            v->col = v->cols;
         put(v, '\r');
         if (p[0] > 1) {
             put(v, CSI_8);
             put_num(v, p[0] - 1);
             put(v, 'C');
         }
+        return;
+    case 'd':                                 /* VPA */
+        params(v->par, v->plen, p, 4);
+        if (p[0] == 0)
+            p[0] = 1;
+        cup(v, p[0], v->col);
+        return;
+    case 'r':                                 /* DECSTBM — not Amiga aWBR */
+        n = params(v->par, v->plen, p, 4);
+        v->st = (n < 1 || p[0] == 0) ? 1 : p[0];
+        v->sb = (n < 2 || p[1] == 0) ? v->rows : p[1];
+        if (v->st < 1)
+            v->st = 1;
+        if (v->sb > v->rows)
+            v->sb = v->rows;
+        if (v->st > v->sb) {
+            v->st = 1;
+            v->sb = v->rows;
+        }
+        cup(v, 1, 1);
+        return;
+    case 's':
+        v->sav_row = v->row;
+        v->sav_col = v->col;
+        v->saved = 1;
+        return;
+    case 'u':
+        if (v->saved)
+            cup(v, v->sav_row, v->sav_col);
         return;
     case 'X':
         params(v->par, v->plen, p, 4);
@@ -337,7 +627,7 @@ csi_dispatch(struct vt *v, unsigned char final)
         }
         return;
     }
-    /* r (scroll region), s/u, t, d, c, b, q ...: swallowed */
+    /* t, c, b, q ...: swallowed */
 }
 
 /* ---- the state machine --------------------------------------------- */
@@ -360,8 +650,10 @@ vt_write(struct vt *v, const unsigned char *p, unsigned long n)
             if (v->ulen > 0) {
                 if ((c & 0xC0) == 0x80) {
                     v->ucs = (v->ucs << 6) | (c & 0x3F);
-                    if (--v->ulen == 0)
+                    if (--v->ulen == 0) {
                         put_ucs(v, v->ucs);
+                        note_char(v);
+                    }
                     continue;
                 }
                 v->ulen = 0;
@@ -374,6 +666,7 @@ vt_write(struct vt *v, const unsigned char *p, unsigned long n)
                     put_dec(v, c);
                 else
                     put(v, c);
+                note_char(v);
             } else if (c >= 0xC2 && c <= 0xDF) {
                 v->ucs = c & 0x1F;
                 v->ulen = 1;
@@ -385,9 +678,26 @@ vt_write(struct vt *v, const unsigned char *p, unsigned long n)
                 v->ulen = 3;
             } else if (c >= 0x80) {
                 put(v, '?');                  /* never pass C1 (0x9B!) */
-            } else if (c == 7 || c == 8 || c == 9 || c == 10 || c == 12
-                    || c == 13) {
+            } else if (c == 13) {
+                v->col = 1;
                 put(v, c);
+            } else if (c == 10) {
+                index_down(v);
+            } else if (c == 8) {
+                if (v->col > 1)
+                    v->col--;
+                put(v, c);
+            } else if (c == 9) {
+                v->col = ((v->col - 1) / 8 + 1) * 8 + 1;
+                if (v->col > v->cols)
+                    v->col = v->cols;
+                put(v, c);
+            } else if (c == 7 || c == 12) {
+                put(v, c);
+                if (c == 12) {
+                    v->row = 1;
+                    v->col = 1;
+                }
             }
             /* other C0 controls (SO/SI switch the Amiga charset): drop */
             break;
@@ -399,20 +709,52 @@ vt_write(struct vt *v, const unsigned char *p, unsigned long n)
                 v->inter = 0;
             } else if (c == ']' || c == 'P' || c == '_' || c == '^') {
                 v->state = S_OSC;            /* OSC, DCS, APC, PM */
+                v->oscn = 0;
             } else if (c == '(') {
                 v->state = S_CHARSET;
             } else if (c == ')' || c == '*' || c == '+' || c == '#'
                     || c == '%' || c == ' ') {
                 v->state = S_ESC_SKIP;
-            } else if (c == 'M' || c == 'D' || c == 'E' || c == 'c') {
+            } else if (c == '7') {
+                v->sav_row = v->row;
+                v->sav_col = v->col;
+                v->saved = 1;
+            } else if (c == '8') {
+                if (v->saved)
+                    cup(v, v->sav_row, v->sav_col);
+            } else if (c == 'D') {
+                index_down(v);
+            } else if (c == 'E') {
+                v->col = 1;
+                put(v, '\r');
+                index_down(v);
+            } else if (c == 'M') {
+                index_up(v);
+            } else if (c == 'c') {
                 put(v, 0x1B);
                 put(v, c);
-                if (c == 'c') {
-                    v->dec_graphics = 0;
-                    v->app_cursor = 0;
+                v->dec_graphics = 0;
+                v->app_cursor = 0;
+                if (v->mouse)
+                    mouse_sre(v, 0);
+                v->mouse = 0;
+                v->mouse_sgr = 0;
+                v->st = 1;
+                v->sb = v->rows;
+                v->row = 1;
+                v->col = 1;
+                v->saved = 0;
+                /* RIS resets aSDSS; put reverse pens and window bg back. */
+                if (v->reverse) {
+                    put(v, CSI_8);
+                    puts_(v, "41;30m");
+                    put(v, CSI_8);
+                    puts_(v, ">1m");
+                    put(v, CSI_8);
+                    puts_(v, " s");
                 }
             }
-            /* ESC 7/8, ESC =/>, others: swallowed */
+            /* ESC =/>, others: swallowed */
             break;
         case S_CSI:
             if (c >= 0x30 && c <= 0x3F) {
@@ -434,13 +776,24 @@ vt_write(struct vt *v, const unsigned char *p, unsigned long n)
             }
             break;
         case S_OSC:
-            if (c == 7)
+            if (c == 7) {
+                osc_dispatch(v);
+                v->oscn = 0;
                 v->state = S_GROUND;
-            else if (c == 0x1B)
+            } else if (c == 0x1B) {
                 v->state = S_OSC_ESC;
+            } else if (v->oscn < (int)sizeof(v->osc) - 1) {
+                v->osc[v->oscn++] = (char)c;
+            }
             break;
         case S_OSC_ESC:
-            v->state = c == '\\' ? S_GROUND : S_OSC;
+            if (c == '\\') {
+                osc_dispatch(v);
+                v->oscn = 0;
+                v->state = S_GROUND;
+            } else {
+                v->state = S_OSC;
+            }
             break;
         case S_CHARSET:
             v->dec_graphics = (c == '0');
@@ -474,6 +827,94 @@ emit_s(unsigned char *o, const char *s)
         n++;
     }
     return n;
+}
+
+static unsigned long
+emit_num(unsigned char *o, unsigned long n)
+{
+    char d[12];
+    int i, j;
+
+    i = 0;
+    do {
+        d[i++] = (char)('0' + (n % 10));
+        n /= 10;
+    } while (n > 0);
+    j = 0;
+    while (i > 0)
+        o[j++] = (unsigned char)d[--i];
+    return (unsigned long)j;
+}
+
+/* IECLASS_RAWMOUSE / POINTERPOS -> xterm X10 or SGR 1006 */
+static unsigned long
+km_mouse(struct keymap *k, unsigned char *o, unsigned long *p)
+{
+    static int last = 3;
+    unsigned long x, y, n;
+    int code, up, b, motion, sb;
+
+    code = (int)p[2];
+    up = (code & 0x80) != 0;
+    code &= 0x7F;
+    motion = (p[0] == 4) || (code != 0x68 && code != 0x69 && code != 0x6A);
+    if (code == 0x68)
+        b = 0;
+    else if (code == 0x69)
+        b = 2;
+    else if (code == 0x6A)
+        b = 1;
+    else
+        b = last == 3 ? 3 : last;
+    if (motion) {
+        if (k->vt->mouse != 1002 && k->vt->mouse != 1003)
+            return 0;
+        sb = 32 + (last == 3 ? 3 : last);
+    } else if (up) {
+        sb = b;
+        last = 3;
+    } else {
+        sb = b;
+        last = b;
+    }
+    if (k->vt->mouse == 9 && (up || motion))
+        return 0;
+    x = p[4];
+    y = p[5];
+    if (x > k->cols)
+        x = x / 8 + 1;
+    if (y > k->rows)
+        y = y / 8 + 1;
+    if (x < 1)
+        x = 1;
+    if (y < 1)
+        y = 1;
+    if (k->vt->mouse_sgr) {
+        o[0] = 0x1B;
+        o[1] = '[';
+        o[2] = '<';
+        n = 3;
+        n += emit_num(o + n, (unsigned long)sb);
+        o[n++] = ';';
+        n += emit_num(o + n, x);
+        o[n++] = ';';
+        n += emit_num(o + n, y);
+        o[n++] = (unsigned char)(up && !motion ? 'm' : 'M');
+        return n;
+    }
+    if (up)
+        sb = 3;
+    if (x > 223)
+        x = 223;
+    if (y > 223)
+        y = 223;
+    o[0] = 0x1B;
+    o[1] = '[';
+    o[2] = 'M';
+    o[3] = (unsigned char)(32 + sb);
+    o[4] = (unsigned char)(32 + x);
+    o[5] = (unsigned char)(32 + y);
+    return 6;
 }
 
 /* a complete console CSI sequence (without the CSI) */
@@ -532,15 +973,30 @@ km_csi(struct keymap *k, unsigned char *o, int *flags)
         if (n == 4 && p[2] > 0 && p[3] > 0) {
             k->rows = p[2];
             k->cols = p[3];
+            if (k->vt != NULL) {
+                if (k->vt->sb == k->vt->rows)
+                    k->vt->sb = p[2];
+                k->vt->rows = p[2];
+                k->vt->cols = p[3];
+            }
             *flags |= KM_RESIZED;
         }
         return 0;
     }
     if (final == '|') {
-        /* raw input event; class 12 = window resized */
+        /* aIER: CSI class;subclass;code;qual;x;y;sec;micros | */
         n = params((const char *)s, len - 1, p, 8);
-        if (p[0] == 12)
-            *flags |= KM_REQUERY;
+        if (p[0] == 11)
+            *flags |= KM_CLOSE;               /* IECLASS_CLOSEWINDOW */
+        else if (p[0] == 12 || p[0] == 21)
+            *flags |= KM_REQUERY;             /* SIZEWINDOW / CHANGEWINDOW */
+        else if ((p[0] == 2 || p[0] == 4) && k->vt != NULL && k->vt->mouse)
+            return km_mouse(k, o, p);
+        return 0;                             /* never inject into the pty */
+    }
+    if (final == 'v') {
+        /* aRAV: CSI 0 SP v — clip utility wants us to paste */
+        *flags |= KM_PASTE;
         return 0;
     }
     if (final == 'R') {
@@ -565,19 +1021,22 @@ km_feed(struct keymap *k, const unsigned char *in, unsigned long n,
     for (i = 0; i < n; i++) {
         c = in[i];
         if (k->state) {
-            if (k->len < (int)sizeof(k->seq))
-                k->seq[k->len++] = c;
             if (c >= 0x40 && c <= 0x7E) {
+                if (k->len < (int)sizeof(k->seq))
+                    k->seq[k->len++] = c;
                 k->state = 0;
-                o += km_csi(k, out + o, flags);
-            } else if (k->len == (int)sizeof(k->seq)) {
-                k->state = 0;                 /* runaway: drop */
+                if (k->len < (int)sizeof(k->seq))
+                    o += km_csi(k, out + o, flags);
+            } else if (k->len < (int)sizeof(k->seq) - 1) {
+                k->seq[k->len++] = c;
             }
             continue;
         }
         if (c == CSI_8) {
             k->state = 1;
             k->len = 0;
+        } else if (c == 0x1C) {
+            *flags |= KM_CLOSE;               /* CON: Ctrl-\ in raw mode */
         } else if (c == 0x08) {
             out[o++] = 0x7F;                  /* Backspace */
         } else if (c == 0x7F) {

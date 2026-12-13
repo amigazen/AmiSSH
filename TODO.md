@@ -21,8 +21,8 @@ need a decision before code is written.
   - [ ] The async console read (ACTION_READ packet) together with
         WaitSelect: no lost keys, and the `CSI 6n` trick ends the pending
         read on exit.
-  - [ ] The window-size query (`CSI 0 SP q`), resize events (`CSI 12{`),
-        and `window-change` reaching the server.
+  - [ ] The window-size query (`CSI 0 SP q`), raw events (`CSI 11;12;13;21{`:
+        close, size, refresh, zoom), and `window-change` reaching the server.
   - [ ] Raw mode is always restored, including on error paths and Ctrl-F.
   - [ ] known_hosts: `ENVARC:ssh` is created on first use, and an
         appended line can be read by OpenSSH.
@@ -108,14 +108,18 @@ keys took 1,011 M. At 14 MHz that is about 17 s and 72 s.
 
 ## 5. Terminal
 
-- [ ] **DECSTBM scroll regions:** emulate them with `CUP top; DL` plus
+- [x] **DECSTBM scroll regions:** emulate them with `CUP top; DL` plus
       `CUP bottom; IL` (DESIGN 6.1). vim, less and tmux need this.
-- [ ] **Save and restore the cursor** (`ESC 7/8`, `CSI s/u`), and **VPA**
-      (`CSI d`). This needs cursor tracking in the filter, or the cell
-      grid below.
-- [ ] **Window title:** OSC 0/2 to `SetWindowTitles` (optional).
-- [ ] **Pens:** 4-colour Workbench screens. Map colours 30-37 to the pens
-      that exist, and keep text readable on the default grey.
+- [x] **Save and restore the cursor** (`ESC 7/8`, `CSI s/u`), and **VPA**
+      (`CSI d`). Cursor tracking in the filter; `CSI s` is swallowed
+      (Amiga aSDSS).
+- [ ] **Window title:** OSC 0/2 to `SetWindowTitles` (skipped).
+- [x] **Pens:** 4-colour Workbench screens. Map colours 30-37 to the pens
+      that exist, and keep text readable on the default grey. Depth from
+      a one-shot `ACTION_DISK_INFO` / `ACTION_UNDISK_INFO`.
+- [x] **OSC 52** clipboard write via `clipboard.device` (FTXT CHRS).
+- [x] **xterm mouse** (`CSI ?9/1000/1002/1003/1006`): `aSRE` class 2/4,
+      `IECLASS_RAWMOUSE` to X10 or SGR 1006.
 - [ ] **(design) A cell-grid emulator** (DESIGN, milestone 7) as a
       replacement for the filter. Decide after vim/less/top have been
       tried on real hardware.

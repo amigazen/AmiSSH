@@ -5,10 +5,11 @@
  * plat_amiga.c - AmigaOS 3.x front end and platform layer for AmiSSH.
  *
  *   SSH DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K,K=KNOWNHOSTS/K,
- *       V=VERBOSE/S,CMD/F
+ *       V=VERBOSE/S,REV=REVERSE/S,CMD/F
  *
  *   SSH tim@host.example.com
  *   SSH host P=2222 V
+ *   SSH host REV                 reverse pens (text 0 on cell 1, window >1)
  *   SSH host CMD uname -a        (no terminal; output to stdout)
  *
  * Runs in the Shell window it was started from: raw mode via SetMode(),
@@ -33,6 +34,7 @@
 
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/errno.h>
 #include <netinet/in.h>
 #include <netdb.h>
 #include <proto/bsdsocket.h>
@@ -42,13 +44,20 @@
 #include "core/keyfile.h"
 #include "term/vtfilter.h"
 #include "plat.h"
+#include "con_clip.h"
 
 #define TEMPLATE "DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K," \
-                 "K=KNOWNHOSTS/K,V=VERBOSE/S,CMD/F"
-enum { A_DEST, A_PORT, A_USER, A_ID, A_TERM, A_KH, A_VERBOSE, A_CMD, A_N };
+                 "K=KNOWNHOSTS/K,V=VERBOSE/S,REV=REVERSE/S,CMD/F"
+enum { A_DEST, A_PORT, A_USER, A_ID, A_TERM, A_KH, A_VERBOSE, A_REVERSE,
+       A_CMD, A_N };
 
 #define MAIN_STACK (96UL * 1024UL)
 #define CSI "\x9b"
+/* aSRE: CLOSEWINDOW, SIZEWINDOW, REFRESHWINDOW, CHANGEWINDOW (zoom) */
+#define RAW_ON     CSI "11;12;13;21{"
+#define RAW_OFF    CSI "2;4;11;12;13;21}"
+#define RAW_ON_LEN  13
+#define RAW_OFF_LEN 17
 
 static const char version[] = "$VER: SSH 0.1 (13.12.2026) Sesshin";
 
@@ -63,6 +72,12 @@ VOID atls_mb_platform_cleanup(VOID);
 static LONG args[A_N];
 static int interactive = 0;
 static int raw_mode = 0;
+static int reverse_wanted = 0;
+static int reverse_applied = 0;
+static int have_window = 0;
+
+#define BREAK_MASK (SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D \
+                    | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F)
 static char kh_file[256];
 static struct vt vt;
 static struct keymap km;
@@ -92,12 +107,47 @@ vt_emit(void *ctx, const unsigned char *p, unsigned long n)
 }
 
 static void
+vt_clip(void *ctx, const unsigned char *p, unsigned long n)
+{
+    (void)ctx;
+    con_clip_set(p, n);
+}
+
+static void
 set_raw(int on)
 {
     if (on != raw_mode) {
-        SetMode(Input(), on ? 1 : 0);
+        if (SetMode(Input(), on ? 1 : 0) && on)
+            have_window = (IoErr() == 1);
         raw_mode = on;
     }
+}
+
+/* Pen swap (not SGR 7): text pen 0 on cell pen 1, window bg >1, then
+ * CUP+ED to fill.  aSDSS (CSI SP s) makes those pens the SGR 0 default.
+ * Digit SGR and >n are separate writes; mixed parameters dropped 7. */
+static void
+apply_reverse(int on)
+{
+    if (!reverse_wanted || !have_window)
+        return;
+    if (on == reverse_applied)
+        return;
+    if (on) {
+        con_write(CSI "41;30m", 7);
+        con_write(CSI ">1m", 4);
+        con_write(CSI "H", 2);
+        con_write(CSI "J", 2);
+        con_write(CSI " s", 3);
+    } else {
+        con_write(CSI "40;31m", 7);
+        con_write(CSI ">0m", 4);
+        con_write(CSI "H", 2);
+        con_write(CSI "J", 2);
+        con_write(CSI " s", 3);
+        con_write(CSI "0m", 3);
+    }
+    reverse_applied = on;
 }
 
 void
@@ -410,13 +460,51 @@ conread_finish(struct conread *c)
     con_drain();
 }
 
+/* CON: turns Ctrl-C..F into break signals even in raw mode.  C/D/E go
+ * to the pty; F hangs up locally. */
+static int
+handle_breaks(struct ssh *s, ULONG sigs)
+{
+    unsigned char c;
+    int rc;
+
+    rc = SSH_OK;
+    if (sigs & SIGBREAKF_CTRL_C) {
+        c = 3;
+        rc = ssh_channel_send(s, &c, 1);
+        if (rc != SSH_OK)
+            return rc;
+    }
+    if (sigs & SIGBREAKF_CTRL_D) {
+        c = 4;
+        rc = ssh_channel_send(s, &c, 1);
+        if (rc != SSH_OK)
+            return rc;
+    }
+    if (sigs & SIGBREAKF_CTRL_E) {
+        c = 5;
+        rc = ssh_channel_send(s, &c, 1);
+        if (rc != SSH_OK)
+            return rc;
+    }
+    if (sigs & SIGBREAKF_CTRL_F)
+        return 1;
+    return 0;
+}
+
+static int
+paste_emit(void *ctx, const unsigned char *p, unsigned long n)
+{
+    return ssh_channel_send((struct ssh *)ctx, p, n);
+}
+
 static int
 session_loop(struct ssh *s, LONG sock)
 {
     unsigned char out[128 * 8 + 8];
     struct conread cr;
     unsigned long o, k, i;
-    ULONG sigs, portsig;
+    ULONG sigs, portsig, brk;
     fd_set rfds;
     LONG n;
     int rc, flags, at_bol, tilde;
@@ -439,26 +527,45 @@ session_loop(struct ssh *s, LONG sock)
         vt_flush(&vt);
         FD_ZERO(&rfds);
         FD_SET(sock, &rfds);
-        sigs = portsig | SIGBREAKF_CTRL_F;
+        /* User mask is the console reply only.  BREAK_MASK is Roadshow's
+         * default SBTC_BREAKMASK: putting it in both makes Ctrl-C
+         * ambiguous, and WaitSelect returns -1/EINTR for Ctrl-C. */
+        sigs = portsig;
         n = WaitSelect(sock + 1, &rfds, NULL, NULL, NULL, &sigs);
         if (n < 0) {
-            rc = SSH_ERR_NET;
-            break;
+            if (Errno() != EINTR) {
+                rc = SSH_ERR_NET;
+                break;
+            }
+            n = 0;
+            sigs = 0;
         }
         if (n > 0 && FD_ISSET(sock, &rfds)) {
             rc = ssh_pump(s, 0);
             if (rc != SSH_OK)
                 break;
         }
-        if (sigs & SIGBREAKF_CTRL_F) {
-            plat_log("\n*** Break: connection closed.\n");
-            break;
+        brk = SetSignal(0, BREAK_MASK);
+        if (brk & BREAK_MASK) {
+            rc = handle_breaks(s, brk);
+            if (rc == 1) {
+                plat_log("\n*** Break: connection closed.\n");
+                rc = SSH_OK;
+                break;
+            }
+            if (rc != SSH_OK)
+                break;
         }
         if ((sigs & portsig) && GetMsg(cr.port) != NULL) {
             cr.pending = 0;
             n = cr.sp->sp_Pkt.dp_Res1;
-            if (n <= 0)
+            if (n <= 0) {
+                if (cr.sp->sp_Pkt.dp_Res2 == ERROR_BREAK) {
+                    conread_queue(&cr);
+                    continue;
+                }
                 break;
+            }
             o = km_feed(&km, cr.buf, (unsigned long)n, out, &flags);
             /* ~. after a line end disconnects */
             k = 0;
@@ -478,8 +585,17 @@ session_loop(struct ssh *s, LONG sock)
                 at_bol = out[i] == '\r' || out[i] == '\n';
                 out[k++] = out[i];
             }
+            if (flags & KM_CLOSE) {
+                plat_log("\nConnection closed.\n");
+                goto out;
+            }
             if (k > 0) {
                 rc = ssh_channel_send(s, out, k);
+                if (rc != SSH_OK)
+                    break;
+            }
+            if (flags & KM_PASTE) {
+                rc = con_clip_paste(paste_emit, s);
                 if (rc != SSH_OK)
                     break;
             }
@@ -496,8 +612,9 @@ session_loop(struct ssh *s, LONG sock)
 out:
     vt_flush(&vt);
     /* Stop resize reports before finishing the read (avoids a late CSI). */
-    con_write(CSI "12}", 4);
+    con_write(RAW_OFF, RAW_OFF_LEN);
     con_write(CSI " p", 3);
+    apply_reverse(0);
     if (cr.port != NULL && cr.sp != NULL)
         conread_finish(&cr);
     if (cr.sp != NULL)
@@ -532,6 +649,7 @@ ssh_main(void *unused)
     if (cmd != NULL && cmd[0] == 0)
         cmd = NULL;
     interactive = cmd == NULL;
+    reverse_wanted = interactive && args[A_REVERSE] != 0;
     term = args[A_TERM] ? (const char *)args[A_TERM] : "xterm";
     strncpy(kh_file, args[A_KH] ? (const char *)args[A_KH]
         : "ENVARC:ssh/known_hosts", sizeof(kh_file) - 1);
@@ -557,6 +675,8 @@ ssh_main(void *unused)
     strncpy(host, dest, sizeof(host) - 1);
 
     vt_init(&vt, vt_emit, NULL);
+    vt.reverse = reverse_wanted;
+    vt.clip = vt_clip;
     km_init(&km, &vt);
 
     if (sc_init() != 0) {
@@ -600,15 +720,18 @@ ssh_main(void *unused)
         rc = ssh_auth(s, user, NULL, keys, nkeys);
     if (rc == SSH_OK && interactive) {
         set_raw(1);
+        vt.reverse = reverse_wanted && have_window;
+        vt.npens = have_window ? con_screen_pens() : 8;
+        apply_reverse(1);
         initial_size();
     }
     if (rc == SSH_OK)
         rc = ssh_session_open(s, interactive ? term : NULL, km.cols, km.rows,
             cmd);
     if (rc == SSH_OK && interactive) {
-        con_write(CSI "12{", 4);          /* report window resizes */
+        con_write(RAW_ON, RAW_ON_LEN);
         rc = session_loop(s, sock);
-        /* 12} / cursor-on / drain happen inside session_loop before SetMode */
+        /* RAW_OFF / cursor-on / drain happen inside session_loop before SetMode */
     } else if (rc == SSH_OK) {
         ssh_channel_eof(s);
         do {
@@ -617,6 +740,7 @@ ssh_main(void *unused)
         if (rc == SSH_ERR_CLOSED)
             rc = SSH_OK;
     }
+    apply_reverse(0);
     set_raw(0);
     if (rc == SSH_OK) {
         long st = s->chans[0].exit_status;
@@ -667,6 +791,7 @@ amiga_main(VOID)
     } else {
         PrintFault(ERROR_NO_FREE_STORE, (STRPTR)"SSH");
     }
+    apply_reverse(0);
     set_raw(0);
     atls_mb_platform_cleanup();
     FreeArgs(rd);

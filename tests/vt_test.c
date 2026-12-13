@@ -10,6 +10,8 @@
 
 static unsigned char got[4096];
 static unsigned long glen;
+static unsigned char clipb[64];
+static unsigned long clipn;
 static int fails;
 
 static void emit(void *ctx, const unsigned char *p, unsigned long n)
@@ -17,6 +19,15 @@ static void emit(void *ctx, const unsigned char *p, unsigned long n)
     (void)ctx;
     memcpy(got + glen, p, n);
     glen += n;
+}
+
+static void clip_emit(void *ctx, const unsigned char *p, unsigned long n)
+{
+    (void)ctx;
+    if (n > sizeof(clipb))
+        n = sizeof(clipb);
+    memcpy(clipb, p, n);
+    clipn = n;
 }
 
 static void show(const unsigned char *p, unsigned long n)
@@ -74,6 +85,30 @@ int main(void)
     out_case("sgr 256", "\x1b[38;5;196m", "\x9b" "31m");
     out_case("sgr rgb", "\x1b[48;2;0;200;0m", "\x9b" "42m");
     out_case("sgr empty", "\x1b[m", "\x9b" "0m");
+    {
+        struct vt v;
+        vt_init(&v, emit, NULL);
+        v.reverse = 1;
+        glen = 0;
+        vt_write(&v, (const unsigned char *)"\x1b[7m\x1b[27m", 9);
+        vt_flush(&v);
+        if (glen != 7 || memcmp(got, "\x9b" "7m" "\x9b" "27m", 7) != 0) {
+            fails++;
+            printf("FAIL sgr reverse pass: got ");
+            show(got, glen);
+            printf("\n");
+        }
+        glen = 0;
+        vt_write(&v, (const unsigned char *)"\x1b" "c", 2);
+        vt_flush(&v);
+        if (glen != 16 || memcmp(got,
+                "\x1b" "c" "\x9b" "41;30m" "\x9b" ">1m" "\x9b" " s", 16) != 0) {
+            fails++;
+            printf("FAIL ris reverse restore: got ");
+            show(got, glen);
+            printf("\n");
+        }
+    }
     out_case("osc title", "\x1b]0;user@host: ~\x07$ ", "$ ");
     out_case("osc st", "\x1b]2;t\x1b\\x", "x");
     out_case("bracketed paste", "\x1b[?2004h$", "$");
@@ -81,7 +116,41 @@ int main(void)
     out_case("altscreen", "\x1b[?1049h", "\x9bH\x9bJ");
     out_case("cha", "\x1b[5G", "\r\x9b" "4C");
     out_case("ech", "\x1b[3X", "\x9b" "3P\x9b" "3@");
-    out_case("decstbm dropped", "\x1b[1;20r", "");
+    out_case("decstbm", "\x1b[1;20r", "\x9b" "1;1H");
+    out_case("vpa", "\x1b[10d", "\x9b" "10;1H");
+    out_case("csi s save", "\x1b[10;5H\x1b[sX", "\x9b" "10;5HX");
+    out_case("esc 78", "\x1b[10;5H\x1b" "7\x1b[1;1H\x1b" "8",
+        "\x9b" "10;5H" "\x9b" "1;1H" "\x9b" "10;5H");
+    out_case("csi u", "\x1b[10;5H\x1b[s\x1b[H\x1b[u",
+        "\x9b" "10;5H" "\x9bH" "\x9b" "10;5H");
+    out_case("mouse on", "\x1b[?1000h", "\x9b" "2;4{");
+    out_case("mouse off", "\x1b[?1000l", "\x9b" "2;4}");
+    out_case("sgr mouse only", "\x1b[?1006h", "");
+    {
+        struct vt v;
+        const char *osc52;
+        vt_init(&v, emit, NULL);
+        v.npens = 4;
+        glen = 0;
+        vt_write(&v, (const unsigned char *)"\x1b[31;44m", 8);
+        vt_flush(&v);
+        if (glen != 7 || memcmp(got, "\x9b" "33;43m", 7) != 0) {
+            fails++;
+            printf("FAIL 4pen: got ");
+            show(got, glen);
+            printf("\n");
+        }
+        clipn = 0;
+        v.clip = clip_emit;
+        glen = 0;
+        osc52 = "\x1b]52;c;SGVsbG8=\x07";
+        vt_write(&v, (const unsigned char *)osc52, strlen(osc52));
+        vt_flush(&v);
+        if (clipn != 5 || memcmp(clipb, "Hello", 5) != 0) {
+            fails++;
+            printf("FAIL osc52: clipn %lu\n", clipn);
+        }
+    }
     out_case("dec graphics", "\x1b(0lqk\x1b(Bq", "+-+q");
     out_case("split csi", "\x1b[3", "");
     out_case("SO/SI dropped", "a\x0e" "b\x0f", "ab");
@@ -94,7 +163,43 @@ int main(void)
     key_case("bounds", 0, "\x9b" "1;1;30;100 r", "", KM_RESIZED);
     key_case("bounds2", 0, "\x9b" "1;1;30;100r", "", KM_RESIZED);
     key_case("resize ev", 0, "\x9b" "12;0;0;0;0;0;0;0|", "", KM_REQUERY);
+    key_case("zoom ev", 0, "\x9b" "21;0;0;0;0;0;0;0|", "", KM_REQUERY);
+    key_case("close ev", 0, "\x9b" "11;0;0;0;0;0;0;0|", "", KM_CLOSE);
+    key_case("ctrl-fs", 0, "\x1c", "", KM_CLOSE);
+    key_case("paste rav", 0, "\x9b" "0 v", "", KM_PASTE);
+    key_case("refresh swallow", 0, "\x9b" "13;0;0;0;0;0;0;0|", "", 0);
+    key_case("long aIER", 0,
+        "\x9b" "12;0;0;0;0;0;12345678901234567890;12345678901234567890|",
+        "", KM_REQUERY);
     key_case("cpr", 0, "\x9b" "5;10R", "\x1b[5;10R", 0);
+    {
+        struct vt v;
+        struct keymap k;
+        unsigned char o[64];
+        unsigned long n;
+        int f;
+        const char *in;
+        vt_init(&v, emit, NULL);
+        v.mouse = 1000;
+        km_init(&k, &v);
+        in = "\x9b" "2;0;104;0;10;5;0;0|";
+        n = km_feed(&k, (const unsigned char *)in, strlen(in), o, &f);
+        if (n != 6 || o[0] != 0x1B || o[1] != '[' || o[2] != 'M'
+                || o[3] != 32 || o[4] != 42 || o[5] != 37 || f != 0) {
+            fails++;
+            printf("FAIL mouse x10: got ");
+            show(o, n);
+            printf("\n");
+        }
+        v.mouse_sgr = 1;
+        n = km_feed(&k, (const unsigned char *)in, strlen(in), o, &f);
+        if (n != 10 || memcmp(o, "\x1b[<0;10;5M", 10) != 0) {
+            fails++;
+            printf("FAIL mouse sgr: got ");
+            show(o, n);
+            printf("\n");
+        }
+    }
     printf("%s (%d failures)\n", fails ? "FAILED" : "vt ok", fails);
     return fails != 0;
 }

@@ -97,10 +97,10 @@ CORE_OBJS = $(OBJDIR)/buf.o $(OBJDIR)/transport.o $(OBJDIR)/hostkeys.o \
             $(OBJDIR)/auth.o $(OBJDIR)/channel.o $(OBJDIR)/keyfile.o
 # Standalone SSH: static protocol core + crypto + Amiga front end
 SSH_OBJS = $(OBJDIR)/plat_amiga.o $(OBJDIR)/amiga_libc.o $(CORE_OBJS) \
-           $(OBJDIR)/vtfilter.o
+           $(OBJDIR)/vtfilter.o $(OBJDIR)/con_clip.o
 # Wired SSH: UI only; protocol is in amissh.library at runtime
 WIRED_OBJS = $(OBJDIR)/ssh_amiga_lib.o $(OBJDIR)/amiga_libc.o \
-             $(OBJDIR)/vtfilter.o
+             $(OBJDIR)/vtfilter.o $(OBJDIR)/con_clip.o
 # SFTP/SCP CLIs: OpenLibrary + portable sftp.c (buf.o for wire helpers)
 XFER_COMMON = $(OBJDIR)/amissh_sftp_io.o $(OBJDIR)/sftp.o $(OBJDIR)/buf.o \
               $(OBJDIR)/amiga_libc.o $(OBJDIR)/amiga_xfer_libc.o
@@ -120,7 +120,7 @@ RT_OBJS = $(OBJDIR)/ac_lmath.o $(OBJDIR)/ac_llmath.o \
 
 HDRS = core/ssh.h core/buf.h core/sys.h \
        core/keyfile.h core/sftp.h crypto/ssh_crypto.h \
-       plat/plat.h term/vtfilter.h \
+       plat/plat.h plat/con_clip.h term/vtfilter.h \
        include/libraries/amissh.h lib/amissh_funcs.h \
        private/amisshbase.h private/assh_internal.h
 
@@ -162,6 +162,7 @@ $(STARTUP): plat/amissh_start.s
 	$(AS) -q0 -o$@ plat/amissh_start.s
 
 $(OBJDIR)/plat_amiga.o $(OBJDIR)/amiga_libc.o $(OBJDIR)/vtfilter.o \
+$(OBJDIR)/con_clip.o \
 $(OBJDIR)/sftp.o $(CORE_OBJS): $(OBJDIR)/%.o: %.c $(HDRS) makefile.ac $(ACDEP)
 	$(AC) $(ACFLAGS) $(SSHINC) -o $(OBJDIR)/$*.s $<
 	$(AS) -q0 -o$@ $(OBJDIR)/$*.s

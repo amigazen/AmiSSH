@@ -27,6 +27,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>        /* FIONBIO */
+#include <sys/errno.h>
 #include <netinet/in.h>
 #include <netdb.h>
 #include <proto/bsdsocket.h>
@@ -36,12 +37,18 @@
 
 #include "core/sys.h"
 #include "term/vtfilter.h"
+#include "con_clip.h"
 
 #define TEMPLATE "DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K," \
-                 "K=KNOWNHOSTS/K,V=VERBOSE/S,CMD/F"
-enum { A_DEST, A_PORT, A_USER, A_ID, A_TERM, A_KH, A_VERBOSE, A_CMD, A_N };
+                 "K=KNOWNHOSTS/K,V=VERBOSE/S,REV=REVERSE/S,CMD/F"
+enum { A_DEST, A_PORT, A_USER, A_ID, A_TERM, A_KH, A_VERBOSE, A_REVERSE,
+       A_CMD, A_N };
 
 #define CSI "\x9b"
+#define RAW_ON     CSI "11;12;13;21{"
+#define RAW_OFF    CSI "2;4;11;12;13;21}"
+#define RAW_ON_LEN  13
+#define RAW_OFF_LEN 17
 
 static const char version[] = "$VER: SSH 0.1 (13.12.2026) Sesshin/amissh";
 
@@ -53,6 +60,12 @@ struct Library *AmiSshBase = NULL;
 static LONG args[A_N];
 static int interactive = 0;
 static int raw_mode = 0;
+static int reverse_wanted = 0;
+static int reverse_applied = 0;
+static int have_window = 0;
+
+#define BREAK_MASK (SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D \
+                    | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F)
 static char kh_file[256];
 static struct vt vt;
 static struct keymap km;
@@ -71,12 +84,47 @@ vt_emit(void *ctx, const unsigned char *p, unsigned long n)
 }
 
 static void
+vt_clip(void *ctx, const unsigned char *p, unsigned long n)
+{
+    (void)ctx;
+    con_clip_set(p, n);
+}
+
+static void
 set_raw(int on)
 {
     if (on != raw_mode) {
-        SetMode(Input(), on ? 1 : 0);
+        if (SetMode(Input(), on ? 1 : 0) && on)
+            have_window = (IoErr() == 1);
         raw_mode = on;
     }
+}
+
+/* Pen swap (not SGR 7): text pen 0 on cell pen 1, window bg >1, then
+ * CUP+ED to fill.  aSDSS (CSI SP s) makes those pens the SGR 0 default.
+ * Digit SGR and >n are separate writes; mixed parameters dropped 7. */
+static void
+apply_reverse(int on)
+{
+    if (!reverse_wanted || !have_window)
+        return;
+    if (on == reverse_applied)
+        return;
+    if (on) {
+        con_write(CSI "41;30m", 7);
+        con_write(CSI ">1m", 4);
+        con_write(CSI "H", 2);
+        con_write(CSI "J", 2);
+        con_write(CSI " s", 3);
+    } else {
+        con_write(CSI "40;31m", 7);
+        con_write(CSI ">0m", 4);
+        con_write(CSI "H", 2);
+        con_write(CSI "J", 2);
+        con_write(CSI " s", 3);
+        con_write(CSI "0m", 3);
+    }
+    reverse_applied = on;
 }
 
 static void
@@ -279,10 +327,18 @@ ssh_wait_process(struct SSHSession *s, ULONG extrasigs, ULONG *got)
     } else {
         n = WaitSelect(sock + 1, &rfds, NULL, NULL, NULL, &sigs);
     }
+    if (n < 0) {
+        /* Ctrl-C is SBTC_BREAKMASK: -1/EINTR, mask contents undefined.
+         * Session loops pass got and treat EINTR as a signal wakeup;
+         * connect/auth pass NULL and still abort. */
+        if (Errno() == EINTR && got != NULL) {
+            *got = 0;
+            return SSHERR_WOULDBLOCK;
+        }
+        return SSHERR_NET;
+    }
     if (got != NULL)
         *got = sigs;
-    if (n < 0)
-        return SSHERR_NET;
     return SshProcess(s);
 }
 
@@ -341,12 +397,61 @@ drain_channel(struct SSHSession *s, struct SSHChannel *ch)
 }
 
 static LONG
+lib_send(struct SSHChannel *ch, const unsigned char *p, unsigned long n)
+{
+    LONG rc;
+
+    rc = SshChannelWrite(ch, (APTR)p, (LONG)n);
+    if (rc == SSHERR_WOULDBLOCK)
+        return SSHERR_OK;
+    if (rc < 0)
+        return rc;
+    return SSHERR_OK;
+}
+
+static LONG
+handle_breaks(struct SSHChannel *ch, ULONG sigs)
+{
+    unsigned char c;
+    LONG rc;
+
+    rc = SSHERR_OK;
+    if (sigs & SIGBREAKF_CTRL_C) {
+        c = 3;
+        rc = lib_send(ch, &c, 1);
+        if (rc != SSHERR_OK)
+            return rc;
+    }
+    if (sigs & SIGBREAKF_CTRL_D) {
+        c = 4;
+        rc = lib_send(ch, &c, 1);
+        if (rc != SSHERR_OK)
+            return rc;
+    }
+    if (sigs & SIGBREAKF_CTRL_E) {
+        c = 5;
+        rc = lib_send(ch, &c, 1);
+        if (rc != SSHERR_OK)
+            return rc;
+    }
+    if (sigs & SIGBREAKF_CTRL_F)
+        return 1;
+    return 0;
+}
+
+static int
+paste_emit(void *ctx, const unsigned char *p, unsigned long n)
+{
+    return (int)lib_send((struct SSHChannel *)ctx, p, n);
+}
+
+static LONG
 session_loop(struct SSHSession *s, struct SSHChannel *ch)
 {
     unsigned char out[128 * 8 + 8];
     struct conread cr;
     unsigned long o, k, i;
-    ULONG sigs, portsig;
+    ULONG sigs, portsig, brk;
     LONG n, rc, sock;
     int flags, at_bol, tilde;
 
@@ -367,7 +472,7 @@ session_loop(struct SSHSession *s, struct SSHChannel *ch)
     sock = SshGetSocket(s);
     for (;;) {
         vt_flush(&vt);
-        rc = ssh_wait_process(s, portsig | SIGBREAKF_CTRL_F, &sigs);
+        rc = ssh_wait_process(s, portsig, &sigs);
         if (rc == SSHERR_CLOSED) {
             rc = SSHERR_OK;
             break;
@@ -375,15 +480,27 @@ session_loop(struct SSHSession *s, struct SSHChannel *ch)
         if (rc != SSHERR_OK && rc != SSHERR_WOULDBLOCK)
             break;
         drain_channel(s, ch);
-        if (sigs & SIGBREAKF_CTRL_F) {
-            cli_log(NULL, "\n*** Break: connection closed.\n");
-            break;
+        brk = SetSignal(0, BREAK_MASK);
+        if (brk & BREAK_MASK) {
+            rc = handle_breaks(ch, brk);
+            if (rc == 1) {
+                cli_log(NULL, "\n*** Break: connection closed.\n");
+                rc = SSHERR_OK;
+                break;
+            }
+            if (rc != SSHERR_OK)
+                break;
         }
         if ((sigs & portsig) && GetMsg(cr.port) != NULL) {
             cr.pending = 0;
             n = cr.sp->sp_Pkt.dp_Res1;
-            if (n <= 0)
+            if (n <= 0) {
+                if (cr.sp->sp_Pkt.dp_Res2 == ERROR_BREAK) {
+                    conread_queue(&cr);
+                    continue;
+                }
                 break;
+            }
             o = km_feed(&km, cr.buf, (unsigned long)n, out, &flags);
             k = 0;
             for (i = 0; i < o; i++) {
@@ -402,12 +519,21 @@ session_loop(struct SSHSession *s, struct SSHChannel *ch)
                 at_bol = out[i] == '\r' || out[i] == '\n';
                 out[k++] = out[i];
             }
+            if (flags & KM_CLOSE) {
+                cli_log(NULL, "\nConnection closed.\n");
+                goto out;
+            }
             if (k > 0) {
                 rc = SshChannelWrite(ch, out, (LONG)k);
                 if (rc < 0 && rc != SSHERR_WOULDBLOCK)
                     break;
                 if (rc == SSHERR_WOULDBLOCK)
                     rc = SSHERR_OK;
+            }
+            if (flags & KM_PASTE) {
+                rc = con_clip_paste(paste_emit, ch);
+                if (rc != SSHERR_OK)
+                    break;
             }
             if (flags & KM_REQUERY)
                 query_size();
@@ -422,8 +548,9 @@ session_loop(struct SSHSession *s, struct SSHChannel *ch)
     }
 out:
     vt_flush(&vt);
-    con_write(CSI "12}", 4);
+    con_write(RAW_OFF, RAW_OFF_LEN);
     con_write(CSI " p", 3);
+    apply_reverse(0);
     if (cr.port != NULL && cr.sp != NULL)
         conread_finish(&cr);
     if (cr.sp != NULL)
@@ -462,6 +589,7 @@ ssh_main(void *unused)
     if (cmd != NULL && cmd[0] == 0)
         cmd = NULL;
     interactive = cmd == NULL;
+    reverse_wanted = interactive && args[A_REVERSE] != 0;
     term = args[A_TERM] ? (const char *)args[A_TERM] : "xterm";
     strncpy(kh_file, args[A_KH] ? (const char *)args[A_KH]
         : "ENVARC:ssh/known_hosts", sizeof(kh_file) - 1);
@@ -487,6 +615,8 @@ ssh_main(void *unused)
     strncpy(host, dest, sizeof(host) - 1);
 
     vt_init(&vt, vt_emit, NULL);
+    vt.reverse = reverse_wanted;
+    vt.clip = vt_clip;
     km_init(&km, &vt);
 
     AmiSshBase = OpenLibrary(AMISSHNAME, AMISSHVERSION);
@@ -563,6 +693,9 @@ ssh_main(void *unused)
 
     if (interactive) {
         set_raw(1);
+        vt.reverse = reverse_wanted && have_window;
+        vt.npens = have_window ? con_screen_pens() : 8;
+        apply_reverse(1);
         initial_size();
     }
 
@@ -594,7 +727,7 @@ ssh_main(void *unused)
     }
 
     if (interactive) {
-        con_write(CSI "12{", 4);
+        con_write(RAW_ON, RAW_ON_LEN);
         rc = session_loop(s, ch);
     } else {
         SshChannelSendEOF(ch);
@@ -606,6 +739,7 @@ ssh_main(void *unused)
             rc = SSHERR_OK;
     }
 
+    apply_reverse(0);
     set_raw(0);
     if (rc == SSHERR_OK) {
         st = SshChannelExitStatus(ch);
@@ -616,6 +750,7 @@ ssh_main(void *unused)
     goto done;
 
 fail:
+    apply_reverse(0);
     set_raw(0);
     rc = RETURN_ERROR;
 done:
@@ -653,6 +788,7 @@ amiga_main(VOID)
     /* Crypto stack lives in amissh.library; the CLI needs only a modest
      * Shell stack for WaitSelect and VT. */
     rc = ssh_main(NULL);
+    apply_reverse(0);
     set_raw(0);
     FreeArgs(rd);
     CloseLibrary((struct Library *)DOSBase);
