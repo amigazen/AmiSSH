@@ -1,6 +1,6 @@
-# Sesshin (amissh.library)
+# AmiSSH
 
-A small SSH-2 client for AmigaOS 3.x on a 68020 or better (**Sesshin**), with
+A small SSH-2 client for AmigaOS 3.x on a 68020 or better, with
 the protocol core in **amissh.library** for SSH, SCP and SFTP clients. It is
 built with AC and uses the Mbed TLS 4.3 crypto from the AmiTLS tree. See
 [DESIGN.md](DESIGN.md) and [TODO.md](TODO.md) section 6. Licensed under
@@ -66,18 +66,21 @@ passphrase-protected keys, aes-ctr with ETM MACs, zlib, scroll regions
 ## Layout
 
 ```
-Source/core/     protocol: buf, transport (KEX, packets), auth, channel, hostkeys, keyfile
-Source/crypto/   ssh_crypto.h (the only crypto interface) over PSA; Mbed TLS config
-Source/term/     vtfilter.c: xterm output -> Amiga console, Amiga keys -> xterm
-Source/plat/     plat_amiga.c (the Amiga program), plat_posix.c (macOS test build),
-              plat_hostnet.c (emulator test), amissh_start.s, amiga_libc.c
+Source/core/           protocol: buf, transport (KEX, packets), auth, channel, hostkeys, keyfile
+Source/crypto/         ssh_crypto.h (the only crypto interface) over PSA; Mbed TLS config
+Source/include/        public API headers used by the in-tree build (libraries/, proto/, …)
+Source/mbedtls_port/   Amiga platform port + vendor_mbedtls.py
+Source/third_party/mbedtls/  vendored Mbed TLS crypto (Apache-2.0 option)
+Source/term/           vtfilter.c: xterm output -> Amiga console, Amiga keys -> xterm
+Source/plat/           plat_amiga.c, plat_posix.c, plat_hostnet.c, amissh_start.s, …
+SDK/Include_H/         published copy of the same public headers for external consumers
 ```
 
-Mbed TLS is not copied here: both makefiles compile it from
-`../AmiTLS/Source/lib_source/third_party/mbedtls`, using AmiSSH's own
-configuration (`Source/crypto/crypto-config-amissh.h`). The Amiga build also
-uses AmiTLS's platform port: entropy, time, allocator, libc shim, StackSwap
-wrapper and the 68020 bignum kernels.
+Mbed TLS is vendored under `Source/third_party/mbedtls/` (refresh with
+`python3 Source/mbedtls_port/vendor_mbedtls.py` from the ToolChain `mbedtls`
+tree). AmiSSH's configuration is `Source/crypto/crypto-config-amissh.h`.
+The Amiga build uses `Source/mbedtls_port/` for entropy, time, allocator,
+libc shim, StackSwap and the 68020 bignum kernels.
 
 ## Building
 
