@@ -5,8 +5,10 @@
  * auth.c - user authentication (RFC 4252, RFC 4256).
  *
  * Order: "none" (to learn the allowed methods), then publickey, then
- * keyboard-interactive, then password.  ssh_auth_step is non-blocking;
- * ssh_auth is the blocking wrapper for the static client and tests.
+ * password when the caller supplied one, then keyboard-interactive.
+ * (GUI clients collect the password first; kbd-interactive banners
+ * otherwise steal the next USERAUTH packet if Process() polls.)
+ * ssh_auth_step is non-blocking; ssh_auth is the blocking wrapper.
  */
 
 #include "sys.h"
@@ -69,6 +71,11 @@ auth_reply_nb(struct ssh *s)
             continue;
         }
         switch (s->pay[0]) {
+        case SSH_MSG_IGNORE:
+        case SSH_MSG_DEBUG:
+        case SSH_MSG_EXT_INFO:
+        case SSH_MSG_UNIMPLEMENTED:
+            continue;
         case SSH_MSG_USERAUTH_BANNER:
             show_banner(s);
             continue;
@@ -302,14 +309,21 @@ ssh_auth_step(struct ssh *s)
             s->auth_state = SSH_AS_DONE;
             return SSH_OK;
         }
+        if (rc == SSH_MSG_USERAUTH_INFO_REQUEST) {
+            s->auth_state = SSH_AS_KBD_REPLY;
+            return ssh_auth_step(s);
+        }
         if (rc < 0)
             return rc;
         s->auth_state = SSH_AS_PUBKEY;
         /* fall through */
     case SSH_AS_PUBKEY:
         if (!has_method(s, "publickey") || s->auth_key_i >= s->auth_nkeys) {
-            s->auth_state = SSH_AS_KBD;
             s->auth_tries = 0;
+            if (s->auth_have_password && has_method(s, "password"))
+                s->auth_state = SSH_AS_PASSWORD;
+            else
+                s->auth_state = SSH_AS_KBD;
             return ssh_auth_step(s);
         }
         rc = send_publickey(s, s->auth_keys[s->auth_key_i]);
@@ -325,8 +339,10 @@ ssh_auth_step(struct ssh *s)
             s->auth_state = SSH_AS_DONE;
             return SSH_OK;
         }
-        if (rc == SSH_MSG_USERAUTH_INFO_REQUEST)
-            return SSH_ERR_PROTO;
+        if (rc == SSH_MSG_USERAUTH_INFO_REQUEST) {
+            s->auth_state = SSH_AS_KBD_REPLY;
+            return ssh_auth_step(s);
+        }
         if (rc < 0)
             return rc;
         s->auth_key_i++;
@@ -336,9 +352,14 @@ ssh_auth_step(struct ssh *s)
     case SSH_AS_KBD:
         if (!has_method(s, "keyboard-interactive")
                 || s->auth_tries >= AUTH_TRIES) {
-            s->auth_state = SSH_AS_PASSWORD;
-            s->auth_tries = 0;
-            return ssh_auth_step(s);
+            if (has_method(s, "password") && !s->auth_used_pw) {
+                s->auth_state = SSH_AS_PASSWORD;
+                s->auth_tries = 0;
+                return ssh_auth_step(s);
+            }
+            ssh_errorf("%s@%s: Permission denied (%s).", s->user, s->host,
+                s->methods);
+            return SSH_ERR_AUTH;
         }
         rc = send_kbd_start(s);
         if (rc != SSH_OK)
@@ -369,10 +390,16 @@ ssh_auth_step(struct ssh *s)
         if (rc != SSH_OK)
             return rc;
         s->auth_state = SSH_AS_WAIT_KBD;
-        return SSH_ERR_WOULDBLOCK;
+        return ssh_auth_step(s);
 
     case SSH_AS_PASSWORD:
         if (!has_method(s, "password") || s->auth_tries >= AUTH_TRIES) {
+            s->auth_tries = 0;
+            if (has_method(s, "keyboard-interactive")) {
+                s->auth_state = SSH_AS_KBD;
+                s->auth_used_pw = 0;
+                return ssh_auth_step(s);
+            }
             ssh_errorf("%s@%s: Permission denied (%s).", s->user, s->host,
                 s->methods);
             return SSH_ERR_AUTH;
@@ -402,8 +429,10 @@ ssh_auth_step(struct ssh *s)
             s->auth_state = SSH_AS_DONE;
             return SSH_OK;
         }
-        if (rc == SSH_MSG_USERAUTH_INFO_REQUEST)
-            return 0;
+        if (rc == SSH_MSG_USERAUTH_INFO_REQUEST) {
+            s->auth_state = SSH_AS_KBD_REPLY;
+            return ssh_auth_step(s);
+        }
         if (rc < 0)
             return rc;
         s->auth_tries++;
