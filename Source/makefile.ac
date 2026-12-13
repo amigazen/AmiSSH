@@ -1,0 +1,271 @@
+#
+# makefile.ac - Sesshin / AmiSSH for AmigaOS 3.x (68020+), built with AC
+#
+# Run from this directory (Source/):
+#
+#   AmigaOS:   make -f makefile.ac              # standalone SSH (static core)
+#              make -f makefile.ac library      # amissh.library
+#              make -f makefile.ac wired        # SSH-amissh (uses the library)
+#              make -f makefile.ac all          # standalone + library + wired
+#
+#   Host:      make -f makefile.ac HOST=1
+#              Cross build with the host AC, A68k and alink from
+#              github/TCC/src/ac (make host-tools there first).
+#
+# Mbed TLS is vendored in third_party/mbedtls (see mbedtls_port/
+# vendor_mbedtls.py), configured via crypto/inc.  The Amiga platform
+# port in mbedtls_port/ provides entropy, time, allocator, libc shim,
+# StackSwap wrapper and the 680x0 bignum kernels.
+#
+
+CPU    ?= 68020
+CODE   ?= near
+OBJDIR ?= obj-ac$(CPU)
+TARGET := $(OBJDIR)/SSH
+WIREDTARGET := $(OBJDIR)/SSH-amissh
+SFPTARGET := $(OBJDIR)/SFTP
+SCPTARGET := $(OBJDIR)/SCP
+LIBTARGET := $(OBJDIR)/amissh.library
+
+ifeq ($(HOST),)
+# ---- AmigaOS (AmigaDOS commands) -------------------------------------
+ACDIR  ?= ACDIR:
+AC     ?= $(ACDIR)src/ac
+AS      = A68k
+LD      = ALink
+NETINC ?= NETINCLUDE:
+AMIGALIB ?= LIB:amiga.lib
+SYSINC :=
+RM      = delete quiet
+MKDIR   = makedir
+else
+# ---- host cross build (macOS/Linux) ------------------------------------
+# Paths are relative to github/ssh/Source/.
+ACDIR  ?= ../../TCC/src/ac/
+NDK    ?= ../../../NDK/NDK3.2R4
+AC     ?= $(ACDIR)AC
+ACDEP  := $(AC)
+AS      = $(ACDIR)build/host-tools/A68k
+LD      = $(ACDIR)build/host-tools/alink
+NETINC ?= $(NDK)/SANA+RoadshowTCP-IP/netinclude
+AMIGALIB ?= $(NDK)/lib/amiga.lib
+SYSINC := -I$(ACDIR)src/include -I$(NDK)/Include_H
+RM      = rm -f
+MKDIR   = mkdir -p
+endif
+
+ifneq ($(filter 68000 68010,$(CPU)),)
+$(error AmiSSH needs a 68020 or better: build with CPU=68020, 68030, 68040 or 68060)
+endif
+
+CRTDIR := $(ACDIR)src/crt
+MBDIR  := third_party/mbedtls
+PORT   := mbedtls_port
+
+include mbedtls_port/mbedtls_sources.mk
+
+# -code=near: calls are bsr, ALink adds stubs for far ones; the link uses
+# SMALLCODE (one code hunk).  Data is far: no A4 base to keep.
+# (scripts/emu_test.py builds with CODE=far: m68krun links objects itself
+# and has no ALink stubs for out-of-range near calls.)
+ACFLAGS = -q -c -code=$(CODE) -cpu=$(CPU) -DATLS_ASM_BIGNUM
+
+# The config overlay (crypto/inc) must come before Mbed TLS's own.
+MBINC = -Icrypto/inc -Icrypto $(SYSINC) \
+        -I$(MBDIR)/include \
+        -I$(MBDIR)/tf-psa-crypto/include \
+        -I$(MBDIR)/tf-psa-crypto/core \
+        -I$(MBDIR)/tf-psa-crypto/drivers/builtin/include \
+        -I$(MBDIR)/tf-psa-crypto/drivers/builtin/src \
+        -I$(MBDIR)/tf-psa-crypto/drivers/pqcp/include \
+        -I$(MBDIR)/tf-psa-crypto/dispatch \
+        -I$(MBDIR)/tf-psa-crypto/extras \
+        -I$(MBDIR)/tf-psa-crypto/platform \
+        -I$(MBDIR)/tf-psa-crypto/utilities
+
+PORTINC = $(MBINC) -I$(PORT)
+
+# -I. so #include "core/...", "plat/...", "term/...", "crypto/...",
+# "private/..." work on Amiga AC and on the host.
+# Public API headers live in include/ (libraries/, clib/, proto/, …);
+# SDK/Include_H is the published copy for external consumers.
+SSHINC = $(SYSINC) -I$(NETINC) -I.
+LIBINC = $(SYSINC) -I$(NETINC) -Iinclude -I. -Ilib
+
+STARTUP  = $(OBJDIR)/amissh_start.o
+CORE_OBJS = $(OBJDIR)/buf.o $(OBJDIR)/transport.o $(OBJDIR)/hostkeys.o \
+            $(OBJDIR)/auth.o $(OBJDIR)/channel.o $(OBJDIR)/keyfile.o
+# Standalone SSH: static protocol core + crypto + Amiga front end
+SSH_OBJS = $(OBJDIR)/plat_amiga.o $(OBJDIR)/amiga_libc.o $(CORE_OBJS) \
+           $(OBJDIR)/vtfilter.o
+# Wired SSH: UI only; protocol is in amissh.library at runtime
+WIRED_OBJS = $(OBJDIR)/ssh_amiga_lib.o $(OBJDIR)/amiga_libc.o \
+             $(OBJDIR)/vtfilter.o
+# SFTP/SCP CLIs: OpenLibrary + portable sftp.c (buf.o for wire helpers)
+XFER_COMMON = $(OBJDIR)/amissh_sftp_io.o $(OBJDIR)/sftp.o $(OBJDIR)/buf.o \
+              $(OBJDIR)/amiga_libc.o $(OBJDIR)/amiga_xfer_libc.o
+SFTP_OBJS = $(OBJDIR)/sftp_amiga.o $(XFER_COMMON)
+SCP_OBJS = $(OBJDIR)/scp_amiga.o $(XFER_COMMON)
+LIB_START = $(OBJDIR)/StartUp.o
+LIB_OBJS = $(OBJDIR)/LibInit.o $(OBJDIR)/amissh_funcs.o $(OBJDIR)/assh_task.o \
+           $(OBJDIR)/assh_plat.o $(OBJDIR)/amiga_libc.o $(CORE_OBJS)
+GLUE_OBJS = $(OBJDIR)/ssh_crypto_mbed.o
+PORT_OBJS = $(OBJDIR)/atls_mbedtls_platform.o $(OBJDIR)/atls_mbedtls_libc.o \
+            $(OBJDIR)/atls_stack.o $(OBJDIR)/atls_bignum.o
+
+# AC runtime helpers (32/64-bit arithmetic, memcpy & co, switch dispatch),
+# searched as libraries; then amiga.lib is not needed.
+RT_OBJS = $(OBJDIR)/ac_lmath.o $(OBJDIR)/ac_llmath.o \
+          $(OBJDIR)/ac_string.o $(OBJDIR)/ac_cswitch.o
+
+HDRS = core/ssh.h core/buf.h core/sys.h \
+       core/keyfile.h core/sftp.h crypto/ssh_crypto.h \
+       plat/plat.h term/vtfilter.h \
+       include/libraries/amissh.h lib/amissh_funcs.h \
+       private/amisshbase.h private/assh_internal.h
+
+WITHFILE = $(OBJDIR)/ssh.with
+WIREDWITH = $(OBJDIR)/ssh-amissh.with
+SFTPWITH = $(OBJDIR)/sftp.with
+SCPWITH  = $(OBJDIR)/scp.with
+LIBWITH  = $(OBJDIR)/amissh.with
+
+vpath %.c core crypto plat term lib \
+	$(PORT) $(MBEDTLS_SRCDIRS)
+
+.PHONY: all standalone wired library sftp scp clean
+
+# `make -f makefile.ac` with no goal → standalone (same as before)
+.DEFAULT_GOAL := standalone
+
+standalone: $(TARGET)
+
+library: $(LIBTARGET)
+
+# Wired CLI depends on the library image being built first
+wired: $(LIBTARGET) $(WIREDTARGET)
+
+sftp: $(LIBTARGET) $(SFPTARGET)
+
+scp: $(LIBTARGET) $(SCPTARGET)
+
+all: standalone library wired sftp scp
+
+$(OBJDIR):
+	$(MKDIR) $(OBJDIR)
+
+$(STARTUP) $(SSH_OBJS) $(WIRED_OBJS) $(SFTP_OBJS) $(SCP_OBJS) \
+		$(LIB_START) $(LIB_OBJS) $(GLUE_OBJS) \
+		$(PORT_OBJS) $(RT_OBJS) $(MBEDTLS_OBJS): | $(OBJDIR)
+
+$(STARTUP): plat/amissh_start.s
+	$(AS) -q0 -o$@ plat/amissh_start.s
+
+$(OBJDIR)/plat_amiga.o $(OBJDIR)/amiga_libc.o $(OBJDIR)/vtfilter.o \
+$(OBJDIR)/sftp.o $(CORE_OBJS): $(OBJDIR)/%.o: %.c $(HDRS) makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(SSHINC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+# Wired CLI needs library headers + Roadshow for TCP connect
+$(OBJDIR)/ssh_amiga_lib.o $(OBJDIR)/sftp_amiga.o $(OBJDIR)/scp_amiga.o \
+$(OBJDIR)/amissh_sftp_io.o $(OBJDIR)/amiga_xfer_libc.o: \
+		$(OBJDIR)/%.o: %.c $(HDRS) makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(LIBINC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+$(LIB_START) $(OBJDIR)/LibInit.o $(OBJDIR)/amissh_funcs.o \
+$(OBJDIR)/assh_task.o $(OBJDIR)/assh_plat.o: $(OBJDIR)/%.o: %.c $(HDRS) \
+		makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(LIBINC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+$(GLUE_OBJS): $(OBJDIR)/%.o: %.c $(HDRS) crypto/crypto-config-amissh.h \
+		makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(MBINC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+$(OBJDIR)/atls_mbedtls_platform.o $(OBJDIR)/atls_mbedtls_libc.o: \
+		$(OBJDIR)/%.o: $(PORT)/%.c makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(PORTINC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+$(OBJDIR)/atls_stack.o: $(PORT)/atls_stack.s
+	$(AS) -q0 -o$@ $(PORT)/atls_stack.s
+
+# 68020+: the mulu.l kernels; atls_bn68020.s includes mbedtls_port/atls_bignum.i
+# relative to Source/ (A68k has no -D)
+$(OBJDIR)/atls_bignum.o: $(PORT)/atls_bn68020.s $(PORT)/atls_bignum.i
+	$(AS) -q0 -o$@ -I. $(PORT)/atls_bn68020.s
+
+$(RT_OBJS): $(OBJDIR)/%.o: $(CRTDIR)/%.s
+	$(AS) -q0 -o$@ $<
+
+$(MBEDTLS_OBJS): $(OBJDIR)/%.o: %.c crypto/crypto-config-amissh.h \
+		crypto/config-amissh.h makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(MBINC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+define nl
+
+
+endef
+
+# ALink reads its arguments from a WITH file (the object list is too long
+# for an AmigaDOS command line).  Plain echo works in AmigaDOS and sh;
+# "TO ..." is quoted because AmigaDOS Echo takes TO as its own keyword.
+$(TARGET): $(STARTUP) $(SSH_OBJS) $(GLUE_OBJS) $(PORT_OBJS) $(MBEDTLS_OBJS) $(RT_OBJS)
+	echo FROM >$(WITHFILE)
+	$(foreach o,$(STARTUP) $(SSH_OBJS) $(GLUE_OBJS) $(PORT_OBJS) $(MBEDTLS_OBJS),echo $(o) >>$(WITHFILE)$(nl))
+	echo LIBRARY >>$(WITHFILE)
+	$(foreach o,$(RT_OBJS),echo $(o) >>$(WITHFILE)$(nl))
+	echo "TO $@" >>$(WITHFILE)
+	echo NODEBUG >>$(WITHFILE)
+	echo SMALLCODE >>$(WITHFILE)
+	$(LD) WITH $(WITHFILE)
+
+# StartUp.o must be first: LibStart is the library hunk entry.
+$(LIBTARGET): $(LIB_START) $(LIB_OBJS) $(GLUE_OBJS) $(PORT_OBJS) $(MBEDTLS_OBJS) $(RT_OBJS)
+	echo FROM >$(LIBWITH)
+	$(foreach o,$(LIB_START) $(LIB_OBJS) $(GLUE_OBJS) $(PORT_OBJS) $(MBEDTLS_OBJS),echo $(o) >>$(LIBWITH)$(nl))
+	echo LIBRARY >>$(LIBWITH)
+	$(foreach o,$(RT_OBJS) $(AMIGALIB),echo $(o) >>$(LIBWITH)$(nl))
+	echo "TO $@" >>$(LIBWITH)
+	echo NODEBUG >>$(LIBWITH)
+	echo SMALLCODE >>$(LIBWITH)
+	$(LD) WITH $(LIBWITH)
+
+# Wired SSH: small CLI; OpenLibrary("amissh.library") at runtime (no static core)
+$(WIREDTARGET): $(STARTUP) $(WIRED_OBJS) $(RT_OBJS)
+	echo FROM >$(WIREDWITH)
+	$(foreach o,$(STARTUP) $(WIRED_OBJS),echo $(o) >>$(WIREDWITH)$(nl))
+	echo LIBRARY >>$(WIREDWITH)
+	$(foreach o,$(RT_OBJS),echo $(o) >>$(WIREDWITH)$(nl))
+	echo "TO $@" >>$(WIREDWITH)
+	echo NODEBUG >>$(WIREDWITH)
+	echo SMALLCODE >>$(WIREDWITH)
+	$(LD) WITH $(WIREDWITH)
+
+$(SFPTARGET): $(STARTUP) $(SFTP_OBJS) $(RT_OBJS)
+	echo FROM >$(SFTPWITH)
+	$(foreach o,$(STARTUP) $(SFTP_OBJS),echo $(o) >>$(SFTPWITH)$(nl))
+	echo LIBRARY >>$(SFTPWITH)
+	$(foreach o,$(RT_OBJS),echo $(o) >>$(SFTPWITH)$(nl))
+	echo "TO $@" >>$(SFTPWITH)
+	echo NODEBUG >>$(SFTPWITH)
+	echo SMALLCODE >>$(SFTPWITH)
+	$(LD) WITH $(SFTPWITH)
+
+$(SCPTARGET): $(STARTUP) $(SCP_OBJS) $(RT_OBJS)
+	echo FROM >$(SCPWITH)
+	$(foreach o,$(STARTUP) $(SCP_OBJS),echo $(o) >>$(SCPWITH)$(nl))
+	echo LIBRARY >>$(SCPWITH)
+	$(foreach o,$(RT_OBJS),echo $(o) >>$(SCPWITH)$(nl))
+	echo "TO $@" >>$(SCPWITH)
+	echo NODEBUG >>$(SCPWITH)
+	echo SMALLCODE >>$(SCPWITH)
+	$(LD) WITH $(SCPWITH)
+
+clean:
+	-$(RM) $(OBJDIR)/*.o $(OBJDIR)/*.s $(WITHFILE) $(WIREDWITH) $(SFTPWITH) \
+		$(SCPWITH) $(LIBWITH) $(TARGET) $(WIREDTARGET) $(SFPTARGET) \
+		$(SCPTARGET) $(LIBTARGET)

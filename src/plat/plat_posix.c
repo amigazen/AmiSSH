@@ -26,175 +26,12 @@
 #include <termios.h>
 #include <unistd.h>
 
-#include "../core/ssh.h"
-#include "../core/keyfile.h"
+#include "core/ssh.h"
+#include "core/keyfile.h"
 #include "plat.h"
 
-static int raw_on = 0;
 static struct termios saved_tio;
 static volatile sig_atomic_t winch = 0;
-static char kh_path[1024];
-
-long
-sc_stack_call(long (*fn)(void *), void *arg)
-{
-    return fn(arg);
-}
-
-int
-plat_send(void *conn, const unsigned char *p, unsigned long n)
-{
-    int fd = (int)(intptr_t)conn;
-    ssize_t w;
-
-    while (n > 0) {
-        w = send(fd, p, n, 0);
-        if (w < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += w;
-        n -= (unsigned long)w;
-    }
-    return 0;
-}
-
-long
-plat_recv(void *conn, unsigned char *p, unsigned long n)
-{
-    int fd = (int)(intptr_t)conn;
-    ssize_t r;
-
-    do {
-        r = recv(fd, p, n, 0);
-    } while (r < 0 && errno == EINTR);
-    return (long)r;
-}
-
-void
-plat_log(const char *msg)
-{
-    size_t n = strlen(msg);
-    size_t i;
-
-    /* in raw mode a bare LF does not return the carriage */
-    for (i = 0; i < n; i++) {
-        if (msg[i] == '\n' && raw_on)
-            fputc('\r', stderr);
-        fputc(msg[i], stderr);
-    }
-    fflush(stderr);
-}
-
-void
-plat_output(int ext, const unsigned char *p, unsigned long n)
-{
-    int fd = ext ? 2 : 1;
-    ssize_t w;
-
-    while (n > 0) {
-        w = write(fd, p, n);
-        if (w < 0) {
-            if (errno == EINTR)
-                continue;
-            return;
-        }
-        p += w;
-        n -= (unsigned long)w;
-    }
-}
-
-static int pw_used = 0;
-
-long
-plat_prompt(const char *prompt, char *buf, unsigned long len, int echo)
-{
-    struct termios t, old;
-    const char *env;
-    FILE *tty;
-    size_t n;
-    int fd;
-
-    env = getenv("AMISSH_PASSWORD");
-    if (!echo && env != NULL && !pw_used) {
-        pw_used = 1;
-        snprintf(buf, len, "%s", env);
-        return (long)strlen(buf);
-    }
-    tty = fopen("/dev/tty", "r+");
-    if (tty == NULL)
-        return -1;
-    fd = fileno(tty);
-    fputs(prompt, tty);
-    fflush(tty);
-    if (!echo) {
-        tcgetattr(fd, &old);
-        t = old;
-        t.c_lflag &= ~(tcflag_t)ECHO;
-        tcsetattr(fd, TCSANOW, &t);
-    }
-    if (fgets(buf, (int)len, tty) == NULL)
-        buf[0] = 0;
-    if (!echo) {
-        tcsetattr(fd, TCSANOW, &old);
-        fputs("\n", tty);
-    }
-    fclose(tty);
-    n = strlen(buf);
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
-        buf[--n] = 0;
-    return (long)n;
-}
-
-unsigned char *
-plat_readfile(const char *name, unsigned long *len)
-{
-    unsigned char *b;
-    FILE *f;
-    long n;
-
-    f = fopen(name, "rb");
-    if (f == NULL)
-        return NULL;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n < 0 || (b = (unsigned char *)malloc((size_t)n + 1)) == NULL) {
-        fclose(f);
-        return NULL;
-    }
-    if (fread(b, 1, (size_t)n, f) != (size_t)n) {
-        fclose(f);
-        free(b);
-        return NULL;
-    }
-    fclose(f);
-    b[n] = 0;
-    *len = (unsigned long)n;
-    return b;
-}
-
-int
-plat_appendfile(const char *name, const char *data, unsigned long len)
-{
-    FILE *f;
-    int r;
-
-    f = fopen(name, "ab");
-    if (f == NULL)
-        return -1;
-    r = fwrite(data, 1, len, f) == len ? 0 : -1;
-    if (fclose(f) != 0)
-        r = -1;
-    return r;
-}
-
-const char *
-plat_known_hosts(void)
-{
-    return kh_path;
-}
 
 /* ------------------------------------------------------------------ */
 /* Terminal                                                            */
@@ -203,10 +40,8 @@ plat_known_hosts(void)
 static void
 raw_off(void)
 {
-    if (raw_on) {
-        tcsetattr(0, TCSANOW, &saved_tio);
-        raw_on = 0;
-    }
+    tcsetattr(0, TCSANOW, &saved_tio);
+    plat_set_raw_log(0);
 }
 
 static void
@@ -219,7 +54,7 @@ raw_enable(void)
     t = saved_tio;
     cfmakeraw(&t);
     tcsetattr(0, TCSANOW, &t);
-    raw_on = 1;
+    plat_set_raw_log(1);
     atexit(raw_off);
 }
 
@@ -310,8 +145,12 @@ main(int argc, char **argv)
     user = NULL;
     term = NULL;
     home = getenv("HOME");
-    snprintf(kh_path, sizeof(kh_path), "%s/.ssh/amissh_known_hosts",
-        home ? home : ".");
+    {
+        char khbuf[1024];
+        snprintf(khbuf, sizeof(khbuf), "%s/.ssh/amissh_known_hosts",
+            home ? home : ".");
+        plat_set_known_hosts(khbuf);
+    }
     nid = 0;
     nkeys = 0;
     for (i = 1; i < argc && argv[i][0] == '-'; i++) {
@@ -328,7 +167,7 @@ main(int argc, char **argv)
         else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc && nid < 8)
             idfiles[nid++] = argv[++i];
         else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc)
-            snprintf(kh_path, sizeof(kh_path), "%s", argv[++i]);
+            plat_set_known_hosts(argv[++i]);
         else
             usage();
     }
@@ -469,7 +308,7 @@ main(int argc, char **argv)
     }
 done:
     raw_off();
-    rc = s->exit_status >= 0 ? (int)s->exit_status : 255;
+    rc = s->chans[0].exit_status >= 0 ? (int)s->chans[0].exit_status : 255;
     ssh_free(s);
     close(fd);
     sc_done();

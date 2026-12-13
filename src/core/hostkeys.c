@@ -8,7 +8,7 @@
 
 #include "sys.h"
 #include "ssh.h"
-#include "../plat/plat.h"
+#include "plat/plat.h"
 
 #define HK_UNKNOWN 0
 #define HK_MATCH   1
@@ -205,7 +205,7 @@ hostkey_check(struct ssh *s, const unsigned char *blob, unsigned long len)
     else
         snprintf(host, sizeof(host), "[%s]:%lu", s->host, s->port);
     hostkey_fingerprint(blob, len, fp, sizeof(fp));
-    file = plat_known_hosts();
+    file = ssh_hook_known_hosts(s);
     res = lookup(file, host, type, tlen, blob, len);
     if (res == HK_MATCH) {
         ssh_logf(s, "ssh: host key %s found in %s", fp, file);
@@ -232,7 +232,8 @@ hostkey_check(struct ssh *s, const unsigned char *blob, unsigned long len)
     ssh_errorf("The authenticity of host '%s' can't be established.\n"
         "%.*s key fingerprint is %s.", host, (int)tlen, type, fp);
     for (;;) {
-        n = plat_prompt("Are you sure you want to continue connecting (yes/no)? ",
+        n = ssh_hook_prompt(s,
+            "Are you sure you want to continue connecting (yes/no)? ",
             answer, sizeof(answer), 1);
         if (n < 0 || strcmp(answer, "no") == 0) {
             ssh_errorf("Host key verification failed.");
@@ -241,7 +242,28 @@ hostkey_check(struct ssh *s, const unsigned char *blob, unsigned long len)
         if (strcmp(answer, "yes") == 0)
             break;
     }
+    return hostkey_append(s, blob, len);
+}
 
+int
+hostkey_append(struct ssh *s, const unsigned char *blob, unsigned long len)
+{
+    char host[300], *line;
+    const unsigned char *type;
+    unsigned long tlen, ll;
+    struct rbuf r;
+    const char *file;
+    long n;
+
+    rb_init(&r, blob, len);
+    tlen = rb_string(&r, &type);
+    if (r.err || tlen == 0)
+        return SSH_ERR_PROTO;
+    if (s->port == 22)
+        snprintf(host, sizeof(host), "%s", s->host);
+    else
+        snprintf(host, sizeof(host), "[%s]:%lu", s->host, s->port);
+    file = ssh_hook_known_hosts(s);
     ll = strlen(host) + tlen + len * 2 + 16;
     line = (char *)malloc(ll);
     if (line == NULL)

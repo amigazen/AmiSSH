@@ -1,0 +1,89 @@
+#
+# Makefile.host - AmiSSH for macOS/Unix, to develop and test the protocol
+# core against a local sshd.  Compiles the vendored Mbed TLS in
+# third_party/mbedtls with the AmiSSH configuration.
+#
+# Run from this directory (Source/):
+#
+#   make -f Makefile.host            -> obj-host/amissh
+#   make -f Makefile.host sftp scp   -> obj-host/sftp obj-host/scp
+#   make -f Makefile.host test       -> ../scripts/host_test.sh
+#
+
+MBDIR  := third_party/mbedtls
+OBJDIR := obj-host
+CC     ?= cc
+
+include mbedtls_port/mbedtls_sources.mk
+
+MBINC = -Icrypto/inc -Icrypto \
+        -I$(MBDIR)/include \
+        -I$(MBDIR)/tf-psa-crypto/include \
+        -I$(MBDIR)/tf-psa-crypto/core \
+        -I$(MBDIR)/tf-psa-crypto/drivers/builtin/include \
+        -I$(MBDIR)/tf-psa-crypto/drivers/builtin/src \
+        -I$(MBDIR)/tf-psa-crypto/drivers/pqcp/include \
+        -I$(MBDIR)/tf-psa-crypto/dispatch \
+        -I$(MBDIR)/tf-psa-crypto/extras \
+        -I$(MBDIR)/tf-psa-crypto/platform \
+        -I$(MBDIR)/tf-psa-crypto/utilities
+
+CFLAGS_COMMON = -O2 -g -DAMISSH_HOST
+# our own code is C89 like the rest of the toolchain
+SSHFLAGS = $(CFLAGS_COMMON) -std=c89 -pedantic -Wall -Wextra \
+           -Wno-long-long -Wno-overlength-strings -D_DARWIN_C_SOURCE -I.
+MBFLAGS  = $(CFLAGS_COMMON) -std=c99 -w
+
+CORE_OBJS = $(OBJDIR)/buf.o $(OBJDIR)/transport.o $(OBJDIR)/hostkeys.o \
+            $(OBJDIR)/auth.o $(OBJDIR)/channel.o $(OBJDIR)/keyfile.o \
+            $(OBJDIR)/ssh_crypto_mbed.o $(OBJDIR)/host_entropy.o \
+            $(OBJDIR)/plat_posix_io.o
+
+SSH_OBJS = $(CORE_OBJS) $(OBJDIR)/plat_posix.o
+SFTP_OBJS = $(CORE_OBJS) $(OBJDIR)/sftp.o $(OBJDIR)/sftp_posix.o
+SCP_OBJS = $(CORE_OBJS) $(OBJDIR)/sftp.o $(OBJDIR)/scp_posix.o
+
+HDRS = core/ssh.h core/buf.h core/keyfile.h \
+       core/sftp.h crypto/ssh_crypto.h plat/plat.h
+
+vpath %.c core crypto plat $(MBEDTLS_SRCDIRS)
+
+.PHONY: all clean test sftp scp
+
+all: $(OBJDIR)/amissh $(OBJDIR)/sftp $(OBJDIR)/scp
+
+sftp: $(OBJDIR)/sftp
+scp: $(OBJDIR)/scp
+
+$(OBJDIR):
+	mkdir -p $(OBJDIR)
+
+$(SSH_OBJS) $(SFTP_OBJS) $(SCP_OBJS) $(MBEDTLS_OBJS): | $(OBJDIR)
+
+$(OBJDIR)/ssh_crypto_mbed.o $(OBJDIR)/host_entropy.o: $(OBJDIR)/%.o: %.c $(HDRS) \
+		crypto/crypto-config-amissh.h
+	$(CC) $(SSHFLAGS) -std=c99 -Wno-pedantic $(MBINC) -c -o $@ $<
+
+$(filter-out $(OBJDIR)/ssh_crypto_mbed.o $(OBJDIR)/host_entropy.o,$(CORE_OBJS) \
+		$(OBJDIR)/plat_posix.o $(OBJDIR)/sftp.o $(OBJDIR)/sftp_posix.o \
+		$(OBJDIR)/scp_posix.o): $(OBJDIR)/%.o: %.c $(HDRS)
+	$(CC) $(SSHFLAGS) -c -o $@ $<
+
+$(MBEDTLS_OBJS): $(OBJDIR)/%.o: %.c crypto/crypto-config-amissh.h \
+		crypto/config-amissh.h
+	$(CC) $(MBFLAGS) $(MBINC) -c -o $@ $<
+
+$(OBJDIR)/amissh: $(SSH_OBJS) $(MBEDTLS_OBJS)
+	$(CC) -o $@ $^
+
+$(OBJDIR)/sftp: $(SFTP_OBJS) $(MBEDTLS_OBJS)
+	$(CC) -o $@ $^
+
+$(OBJDIR)/scp: $(SCP_OBJS) $(MBEDTLS_OBJS)
+	$(CC) -o $@ $^
+
+test: $(OBJDIR)/amissh
+	sh ../scripts/host_test.sh
+
+clean:
+	rm -rf $(OBJDIR)

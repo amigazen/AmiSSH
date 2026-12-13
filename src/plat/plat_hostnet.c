@@ -6,9 +6,9 @@
  * blocking send/recv); key and known_hosts files are strings linked in by
  * scripts/emu_test.py (emu_data.c).  Entry point: emu_run(port, mode).
  */
-#include "../core/sys.h"
-#include "../core/ssh.h"
-#include "../core/keyfile.h"
+#include "core/sys.h"
+#include "core/ssh.h"
+#include "core/keyfile.h"
 #include "plat.h"
 
 struct Library;
@@ -45,16 +45,33 @@ sc_stack_call(long (*fn)(void *), void *arg)
     return fn(arg);
 }
 
+long
+plat_send_nb(void *conn, const unsigned char *p, unsigned long n)
+{
+    long w;
+
+    w = hn_send((long)conn, p, (long)n);
+    if (w > 0)
+        return w;
+    return -1;
+}
+
+long
+plat_recv_nb(void *conn, unsigned char *p, unsigned long n)
+{
+    return hn_recv((long)conn, p, (long)n);
+}
+
 int
 plat_send(void *conn, const unsigned char *p, unsigned long n)
 {
     long w;
 
     while (n > 0) {
-        w = hn_send((long)conn, p, (long)n);
+        w = plat_send_nb(conn, p, n);
         if (w <= 0)
             return -1;
-        p += w;
+        p += (unsigned long)w;
         n -= (unsigned long)w;
     }
     return 0;
@@ -63,7 +80,7 @@ plat_send(void *conn, const unsigned char *p, unsigned long n)
 long
 plat_recv(void *conn, unsigned char *p, unsigned long n)
 {
-    return hn_recv((long)conn, p, (long)n);
+    return plat_recv_nb(conn, p, n);
 }
 
 void
@@ -198,7 +215,7 @@ emu_run(long port, long mode)
     }
     snprintf(line, sizeof(line), "bytes=%lu\n", out_bytes);
     hn_puts(line);
-    rc = s->exit_status;
+    rc = s->chans[0].exit_status;
 out:
     ssh_free(s);
     hn_close(fd);

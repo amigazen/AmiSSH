@@ -1,0 +1,3 @@
+Mbed TLS mbedtls-4.3.0-18-g597f393055
+TF-PSA-Crypto tf-psa-crypto-1.3.0-14-g146811368
+Vendored by mbedtls_port/vendor_mbedtls.py; configuration in crypto/config-amissh.h and crypto/crypto-config-amissh.h.

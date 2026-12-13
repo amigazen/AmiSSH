@@ -34,10 +34,10 @@
 #include <netdb.h>
 #include <proto/bsdsocket.h>
 
-#include "../core/sys.h"
-#include "../core/ssh.h"
-#include "../core/keyfile.h"
-#include "../term/vtfilter.h"
+#include "core/sys.h"
+#include "core/ssh.h"
+#include "core/keyfile.h"
+#include "term/vtfilter.h"
 #include "plat.h"
 
 #define TEMPLATE "DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K," \
@@ -47,7 +47,7 @@ enum { A_DEST, A_PORT, A_USER, A_ID, A_TERM, A_KH, A_VERBOSE, A_CMD, A_N };
 #define MAIN_STACK (96UL * 1024UL)
 #define CSI "\x9b"
 
-static const char version[] = "$VER: SSH 0.1 (12.12.2026) AmiSSH";
+static const char version[] = "$VER: SSH 0.1 (13.12.2026) Sesshin";
 
 struct ExecBase *SysBase = NULL;
 struct DosLibrary *DOSBase = NULL;
@@ -166,17 +166,47 @@ plat_prompt(const char *prompt, char *buf, unsigned long len, int echo)
 /* Network                                                             */
 /* ------------------------------------------------------------------ */
 
+long
+plat_send_nb(void *conn, const unsigned char *p, unsigned long n)
+{
+    LONG w;
+
+    w = send((LONG)conn, (APTR)p, (LONG)n, 0);
+    if (w > 0)
+        return (long)w;
+    if (w == 0)
+        return -1;
+    /* bsdsocket: would-block when the socket is non-blocking */
+    if (Errno() == EWOULDBLOCK)
+        return PLAT_EAGAIN;
+    return -1;
+}
+
+long
+plat_recv_nb(void *conn, unsigned char *p, unsigned long n)
+{
+    LONG r;
+
+    r = recv((LONG)conn, (APTR)p, (LONG)n, 0);
+    if (r >= 0)
+        return (long)r;
+    if (Errno() == EWOULDBLOCK)
+        return PLAT_EAGAIN;
+    return -1;
+}
+
 int
 plat_send(void *conn, const unsigned char *p, unsigned long n)
 {
-    LONG fd = (LONG)conn;
-    LONG w;
+    long w;
 
     while (n > 0) {
-        w = send(fd, (APTR)p, (LONG)n, 0);
+        w = plat_send_nb(conn, p, n);
+        if (w == PLAT_EAGAIN)
+            continue;
         if (w <= 0)
             return -1;
-        p += w;
+        p += (unsigned long)w;
         n -= (unsigned long)w;
     }
     return 0;
@@ -185,7 +215,13 @@ plat_send(void *conn, const unsigned char *p, unsigned long n)
 long
 plat_recv(void *conn, unsigned char *p, unsigned long n)
 {
-    return (long)recv((LONG)conn, (APTR)p, (LONG)n, 0);
+    long r;
+
+    for (;;) {
+        r = plat_recv_nb(conn, p, n);
+        if (r != PLAT_EAGAIN)
+            return r;
+    }
 }
 
 static LONG
@@ -558,10 +594,12 @@ ssh_main(void *unused)
             rc = SSH_OK;
     }
     set_raw(0);
-    if (rc == SSH_OK)
-        rc = s->exit_status > 0 ? (int)s->exit_status : RETURN_OK;
-    else
+    if (rc == SSH_OK) {
+        long st = s->chans[0].exit_status;
+        rc = st > 0 ? (int)st : RETURN_OK;
+    } else {
         rc = RETURN_ERROR;
+    }
     ssh_free(s);
     CloseSocket(sock);
 done:

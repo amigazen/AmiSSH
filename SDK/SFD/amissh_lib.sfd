@@ -1,0 +1,44 @@
+* SPDX-License-Identifier: Apache-2.0
+* Copyright 2026 amigazen project
+*
+==id $VER: amissh_lib.sfd 1.0 (13.12.2026)
+*"amissh.library"
+==base _AmiSshBase
+==basetype struct Library *
+==libname amissh.library
+==include <exec/types.h>
+==include <libraries/amissh.h>
+==bias 30
+==public
+==version 1
+*
+* Sesshin / amissh.library - pull-model SSH-2 client core.
+* OpenLibrary(AMISSHNAME, AMISSHVERSION); pass an already-connected
+* bsdsocket fd and that task's SocketBase in SshOpenA tags.
+*
+struct SSHSession *SshOpenA(struct TagItem *tags) (a0)
+==varargs
+struct SSHSession *SshOpen(...) (a0)
+VOID SshClose(struct SSHSession *s) (a0)
+LONG SshConnect(struct SSHSession *s) (a0)
+LONG SshAuthA(struct SSHSession *s, struct TagItem *tags) (a0,a1)
+==varargs
+LONG SshAuth(struct SSHSession *s, ...) (a0,a1)
+LONG SshGetSocket(struct SSHSession *s) (a0)
+LONG SshWantWrite(struct SSHSession *s) (a0)
+LONG SshProcess(struct SSHSession *s) (a0)
+struct SSHChannel *SshChannelOpenA(struct SSHSession *s, struct TagItem *tags) (a0,a1)
+==varargs
+struct SSHChannel *SshChannelOpen(struct SSHSession *s, ...) (a0,a1)
+LONG SshChannelRead(struct SSHChannel *ch, APTR buffer, LONG len) (a0,a1,d0)
+LONG SshChannelReadExt(struct SSHChannel *ch, APTR buffer, LONG len) (a0,a1,d0)
+LONG SshChannelWrite(struct SSHChannel *ch, APTR buffer, LONG len) (a0,a1,d0)
+LONG SshChannelSendEOF(struct SSHChannel *ch) (a0)
+LONG SshChannelClose(struct SSHChannel *ch) (a0)
+LONG SshChannelExitStatus(struct SSHChannel *ch) (a0)
+LONG SshChannelWindowChange(struct SSHChannel *ch, ULONG cols, ULONG rows) (a0,d0,d1)
+STRPTR SshGetErrorString(LONG code) (d0)
+LONG SshHostKeyFingerprint(struct SSHSession *s, STRPTR out, ULONG olen) (a0,a1,d0)
+LONG SshKnownHostsAdd(struct SSHSession *s) (a0)
+LONG SshChannelReady(struct SSHChannel *ch) (a0)
+==end

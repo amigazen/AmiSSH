@@ -12,7 +12,7 @@
 #include "sys.h"
 #include "ssh.h"
 #include "keyfile.h"
-#include "../plat/plat.h"
+#include "plat/plat.h"
 
 #define BEGIN_MARK "-----BEGIN OPENSSH PRIVATE KEY-----"
 #define END_MARK   "-----END OPENSSH PRIVATE KEY-----"

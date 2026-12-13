@@ -4,7 +4,7 @@
 #ifndef SSH_KEYFILE_H
 #define SSH_KEYFILE_H
 
-#include "../crypto/ssh_crypto.h"
+#include "crypto/ssh_crypto.h"
 
 struct ssh_key {
     char type[32];              /* ssh-rsa, ecdsa-sha2-nistp256 */

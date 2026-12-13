@@ -1,0 +1,772 @@
+TABLE OF CONTENTS
+
+amissh.library/background
+amissh.library/errors
+amissh.library/tags
+amissh.library/SshOpenA
+amissh.library/SshClose
+amissh.library/SshConnect
+amissh.library/SshAuthA
+amissh.library/SshGetSocket
+amissh.library/SshWantWrite
+amissh.library/SshProcess
+amissh.library/SshChannelOpenA
+amissh.library/SshChannelRead
+amissh.library/SshChannelReadExt
+amissh.library/SshChannelWrite
+amissh.library/SshChannelSendEOF
+amissh.library/SshChannelClose
+amissh.library/SshChannelExitStatus
+amissh.library/SshChannelWindowChange
+amissh.library/SshGetErrorString
+amissh.library/SshHostKeyFingerprint
+amissh.library/SshKnownHostsAdd
+amissh.library/SshChannelReady
+
+amissh.library/background                         amissh.library/background
+
+   PURPOSE
+
+   amissh.library is an AmigaOS SSH-2 client shared library.  It
+   provides a pull-model transport, user authentication, and session
+   channels.  Applications hold opaque SSHSession and SSHChannel handles;
+   protocol state and crypto are never exposed.
+
+   amissh does not perform DNS lookup, TCP connect(), or close() on sockets.
+   The caller opens bsdsocket.library, connects a TCP socket, passes the fd
+   and that task's SocketBase in SshOpenA tags, and closes the socket after
+   SshClose().
+
+   BOOTSTRAP
+
+   OpenLibrary(AMISSHNAME, AMISSHVERSION) opens dos.library and
+   utility.library internally.  bsdsocket.library is caller-owned: open it
+   in your task and pass SSHA_SocketBase (and optionally SSHA_ErrnoPtr)
+   when opening a session.
+
+   PULL MODEL
+
+   The library never WaitSelects.  SshConnect, SshAuthA, SshChannelOpenA,
+   and SshProcess may return SSHERR_WOULDBLOCK.  The caller waits on
+   SshGetSocket() for readability, and also for writability when
+   SshWantWrite() is true, then calls SshProcess() (and retries the
+   in-progress step).
+
+   TYPICAL FLOW
+
+   AmiSshBase = OpenLibrary(AMISSHNAME, AMISSHVERSION);
+   SocketBase = OpenLibrary("bsdsocket.library", 4);
+   sock = /* connect TCP to host:port */;
+   {
+       struct TagItem otags[] = {
+           { SSHA_Host, (ULONG)"host.example.com" },
+           { SSHA_User, (ULONG)"tim" },
+           { SSHA_Socket, (ULONG)sock },
+           { SSHA_SocketBase, (ULONG)SocketBase },
+           { SSHA_ErrnoPtr, (ULONG)&errno },
+           { TAG_DONE, 0 }
+       };
+       s = SshOpenA(otags);
+   }
+   do { rc = SshConnect(s); /* WaitSelect + SshProcess when WOULDBLOCK */ }
+       while (rc == SSHERR_WOULDBLOCK);
+   do { rc = SshAuthA(s, atags); }
+       while (rc == SSHERR_WOULDBLOCK);
+   ch = SshChannelOpenA(s, ctags);
+   while (!SshChannelReady(ch)) {
+       /* WaitSelect + SshProcess */
+   }
+   /* SshChannelRead / SshChannelWrite / SshProcess loop */
+   SshChannelClose(ch);
+   SshClose(s);
+   CloseSocket(sock);
+
+   SEE ALSO
+       amissh.library/tags, amissh.library/errors, proto/amissh.h
+
+
+amissh.library/errors                                 amissh.library/errors
+
+   GENERAL INFORMATION
+
+   amissh.library uses SSHERR_* codes defined in libraries/amissh.h.  Values
+   match the portable core (SSH_ERR_*).  SshGetErrorString(code) returns a
+   static English description.
+
+   CODES
+
+   SSHERR_OK (0)
+       Success.
+
+   SSHERR_FAIL (-1)
+       Generic failure (bad handle, invalid arguments, or unspecified
+       error).
+
+   SSHERR_NET (-2)
+       Network / socket I/O error.
+
+   SSHERR_PROTO (-3)
+       SSH protocol error or unexpected message.
+
+   SSHERR_HOSTKEY (-4)
+       Host key verification failed (unknown or changed key).
+
+   SSHERR_AUTH (-5)
+       User authentication failed.
+
+   SSHERR_CLOSED (-6)
+       Connection closed by the peer (or clean EOF on the session).
+
+   SSHERR_MEM (-7)
+       Out of memory.
+
+   SSHERR_WOULDBLOCK (-8)
+       Operation would block.  Wait on SshGetSocket() (and write when
+       SshWantWrite() is true), call SshProcess(), then retry.
+
+   NOTES
+       Channel read/write LVOs return a positive byte count on success.
+       Negative values are SSHERR_* codes.  SshChannelWrite returns the
+       requested length on full success.
+
+   SEE ALSO
+       SshGetErrorString(), libraries/amissh.h
+
+
+amissh.library/tags                                     amissh.library/tags
+
+   GENERAL INFORMATION
+
+   TagItem-based configuration uses SshOpenA(), SshAuthA(), and
+   SshChannelOpenA().  Variadic wrappers SshOpen(), SshAuth(), and
+   SshChannelOpen() are compiler tagcall/macros over the same LVOs.
+   All tag lists are terminated with TAG_DONE.
+
+   SSHA_* — SshOpenA
+
+   SSHA_Host
+       STRPTR hostname (required).  Used for known_hosts lookup and the
+       SSH userauth username default when SSHA_User is omitted from later
+       steps that need it.  Required at open.
+
+   SSHA_Port
+       ULONG TCP port.  Default 22.  Informational for the core (the
+       socket is already connected).
+
+   SSHA_User
+       STRPTR remote user name.  Stored on the session for authentication.
+
+   SSHA_Socket
+       LONG connected bsdsocket file descriptor (required).  Must be
+       non-blocking if the caller uses the WOULDBLOCK pull model.
+
+   SSHA_SocketBase
+       struct Library * — this task's bsdsocket.library base.  Required
+       for socket I/O inside the library.
+
+   SSHA_ErrnoPtr
+       APTR — pointer to the errno location for this task's socket library
+       (AmiTCP/Roadshow style).  Optional but recommended.
+
+   SSHA_KnownHosts
+       STRPTR path to an OpenSSH-format known_hosts file.  Default when
+       omitted: ENVARC:ssh/known_hosts.
+
+   SSHA_Verbose
+       BOOL — enable protocol diagnostic logging via SSHA_LogFn / plat_log.
+
+   SSHA_LogHook / SSHA_PromptHook / SSHA_OutputHook / SSHA_HostKeyHook
+       struct Hook * — reserved; not yet dispatched.  Prefer the C
+       function tags below for CLI tools.
+
+   SSHA_LogFn
+       void (*)(void *ctx, const char *msg) — diagnostic log callback.
+       ctx is SSHA_HookCtx.
+
+   SSHA_PromptFn
+       long (*)(void *ctx, const char *prompt, char *buf, unsigned long len,
+       int echo) — password / keyboard-interactive prompt.  Return 0 on
+       success.  echo is 0 for secrets.
+
+   SSHA_OutputFn
+       void (*)(void *ctx, int ext, const unsigned char *p, unsigned long n)
+       — channel data callback (ext non-zero for stderr / extended data).
+       Optional; most clients use SshChannelRead instead.
+
+   SSHA_HookCtx
+       APTR — context pointer passed to SSHA_*Fn callbacks.
+
+   SSHA_* — SshAuthA
+
+   SSHA_Password
+       STRPTR password, or NULL to rely on keyboard-interactive / prompt.
+
+   SSHA_IdentityFile
+       STRPTR path to an unencrypted openssh-key-v1 private key file.
+       May be repeated (OpenSSH-style identity list).
+
+   SSHA_KeyData / SSHA_KeyDataLen
+       APTR / ULONG — in-memory openssh-key-v1 key blob and length.
+       Reserved for callers that already loaded key material.
+
+   SSHA_* — SshChannelOpenA
+
+   SSHA_Term
+       STRPTR TERM string.  When set, requests a pty (interactive shell
+       unless SSHA_Command is also set).
+
+   SSHA_Cols / SSHA_Rows
+       ULONG terminal size.  Defaults 80 x 24 when SSHA_Term is used.
+
+   SSHA_Command
+       STRPTR remote command for SSH exec (non-interactive).
+
+   SSHA_Subsystem
+       STRPTR subsystem name (e.g. "sftp").  Mutually exclusive with a
+       normal shell/exec open in typical use.
+
+   SEE ALSO
+       SshOpenA(), SshAuthA(), SshChannelOpenA(), libraries/amissh.h
+
+
+amissh.library/SshOpenA                             amissh.library/SshOpenA
+
+   NAME
+       SshOpenA -- Allocate an SSH session on an existing TCP socket.  (V1)
+
+   SYNOPSIS
+       s = SshOpenA(tags);
+       D0             A0
+
+       struct SSHSession *SshOpenA(struct TagItem *tags);
+
+       s = SshOpen(Tag1, ...);
+
+       struct SSHSession *SshOpen(Tag firstTag, ...);
+
+   FUNCTION
+       Creates an SSHSession for a connected TCP socket.  Does not send
+       protocol traffic yet — call SshConnect() next.  SshOpen() is the
+       varargs wrapper for the same LVO.
+
+       Required tags: SSHA_Host, SSHA_Socket.  Pass SSHA_SocketBase for
+       this task's bsdsocket base.  See amissh.library/tags.
+
+   INPUTS
+       tags - TagItem array terminated with TAG_DONE.
+              Variadic form: tag/data pairs ending in TAG_DONE.
+
+   RESULT
+       s - SSHSession pointer, or NULL on failure (missing tags, crypto
+           init failure, or out of memory).
+
+   SEE ALSO
+       SshClose(), SshConnect(), amissh.library/tags
+
+
+amissh.library/SshClose                             amissh.library/SshClose
+
+   NAME
+       SshClose -- Free an SSH session.  (V1)
+
+   SYNOPSIS
+       SshClose(s);
+                A0
+
+       VOID SshClose(struct SSHSession *s);
+
+   FUNCTION
+       Releases the session, any loaded identity keys, and protocol state.
+       Does not close the TCP socket — that remains caller-owned.  Close
+       channels with SshChannelClose() first when possible.
+
+   INPUTS
+       s - SSHSession from SshOpenA(), or NULL (no-op).
+
+   RESULT
+       None.
+
+   SEE ALSO
+       SshOpenA(), SshChannelClose()
+
+
+amissh.library/SshConnect                         amissh.library/SshConnect
+
+   NAME
+       SshConnect -- Run one step of the SSH transport handshake.  (V1)
+
+   SYNOPSIS
+       rc = SshConnect(s);
+       D0                A0
+
+       LONG SshConnect(struct SSHSession *s);
+
+   FUNCTION
+       Advances version exchange, KEX, and NEWKEYS.  Call repeatedly until
+       the result is not SSHERR_WOULDBLOCK.  Between calls, WaitSelect on
+       SshGetSocket() (and write interest when SshWantWrite() is true) and
+       call SshProcess() as needed.
+
+       Host key verification uses the known_hosts file from SSHA_KnownHosts
+       (default ENVARC:ssh/known_hosts).  An unknown or changed key yields
+       SSHERR_HOSTKEY.
+
+   INPUTS
+       s - SSHSession from SshOpenA().
+
+   RESULT
+       rc - SSHERR_OK when the transport is ready for auth,
+            SSHERR_WOULDBLOCK when more I/O is needed, or another SSHERR_*.
+
+   SEE ALSO
+       SshAuthA(), SshProcess(), SshHostKeyFingerprint(), SshKnownHostsAdd()
+
+
+amissh.library/SshAuthA                             amissh.library/SshAuthA
+
+   NAME
+       SshAuthA -- Run one step of user authentication.  (V1)
+
+   SYNOPSIS
+       rc = SshAuthA(s, tags);
+       D0             A0  A1
+
+       LONG SshAuthA(struct SSHSession *s, struct TagItem *tags);
+
+       rc = SshAuth(s, Tag1, ...);
+
+       LONG SshAuth(struct SSHSession *s, ...);
+
+   FUNCTION
+       Advances userauth (publickey, keyboard-interactive, password).
+       Pass identity and password tags on the first call while auth is
+       idle; subsequent WOULDBLOCK retries may pass the same list.
+       SshAuth() is the varargs wrapper for the same LVO.
+
+       Authentication order follows the core: public key, then
+       keyboard-interactive, then password.
+
+   INPUTS
+       s    - SSHSession after successful SshConnect().
+       tags - SSHA_Password, SSHA_IdentityFile (repeatable), optional
+              SSHA_KeyData / SSHA_KeyDataLen.  See amissh.library/tags.
+
+   RESULT
+       rc - SSHERR_OK when authenticated, SSHERR_WOULDBLOCK when more I/O
+            is needed, SSHERR_AUTH on failure, or another SSHERR_*.
+
+   SEE ALSO
+       SshConnect(), SshChannelOpenA(), amissh.library/tags
+
+
+amissh.library/SshGetSocket                     amissh.library/SshGetSocket
+
+   NAME
+       SshGetSocket -- Return the session TCP socket for WaitSelect.  (V1)
+
+   SYNOPSIS
+       fd = SshGetSocket(s);
+       D0                 A0
+
+       LONG SshGetSocket(struct SSHSession *s);
+
+   FUNCTION
+       Returns the bsdsocket fd passed via SSHA_Socket.  Use it with
+       WaitSelect (read always; write when SshWantWrite() is true) in the
+       pull-model loop.
+
+   INPUTS
+       s - SSHSession.
+
+   RESULT
+       fd - socket descriptor, or a negative value if s is invalid.
+
+   SEE ALSO
+       SshWantWrite(), SshProcess()
+
+
+amissh.library/SshWantWrite                     amissh.library/SshWantWrite
+
+   NAME
+       SshWantWrite -- True when the socket must be writable.  (V1)
+
+   SYNOPSIS
+       w = SshWantWrite(s);
+       D0                A0
+
+       LONG SshWantWrite(struct SSHSession *s);
+
+   FUNCTION
+       Returns non-zero when the library has encrypted data to send and
+       the caller should include the socket in the WaitSelect write set
+       before the next SshProcess() / step call.
+
+   INPUTS
+       s - SSHSession.
+
+   RESULT
+       w - non-zero if write interest is needed, else 0.
+
+   SEE ALSO
+       SshGetSocket(), SshProcess()
+
+
+amissh.library/SshProcess                         amissh.library/SshProcess
+
+   NAME
+       SshProcess -- Pump socket I/O and protocol state.  (V1)
+
+   SYNOPSIS
+       rc = SshProcess(s);
+       D0                A0
+
+       LONG SshProcess(struct SSHSession *s);
+
+   FUNCTION
+       Reads available ciphertext, writes pending output, and dispatches
+       protocol messages (including channel data).  Call after WaitSelect
+       indicates readiness, and whenever a step returned SSHERR_WOULDBLOCK.
+
+   INPUTS
+       s - SSHSession.
+
+   RESULT
+       rc - SSHERR_OK, SSHERR_WOULDBLOCK, SSHERR_CLOSED, or another
+            SSHERR_* on hard failure.
+
+   SEE ALSO
+       SshGetSocket(), SshWantWrite(), SshChannelRead()
+
+
+amissh.library/SshChannelOpenA               amissh.library/SshChannelOpenA
+
+   NAME
+       SshChannelOpenA -- Open a session channel (pty/exec/subsystem).  (V1)
+
+   SYNOPSIS
+       ch = SshChannelOpenA(s, tags);
+       D0                    A0  A1
+
+       struct SSHChannel *SshChannelOpenA(struct SSHSession *s,
+           struct TagItem *tags);
+
+       ch = SshChannelOpen(s, Tag1, ...);
+
+       struct SSHChannel *SshChannelOpen(struct SSHSession *s, ...);
+
+   FUNCTION
+       Starts or resumes opening a channel.  Tags select pty (SSHA_Term),
+       exec (SSHA_Command), or subsystem (SSHA_Subsystem).  The open may
+       complete asynchronously: a non-NULL channel that is not yet ready
+       must be polled with SshChannelReady() while calling SshProcess().
+
+       Returning NULL can mean failure or that a WOULDBLOCK open has not
+       yet allocated a wrapper — retry after SshProcess() if an open is
+       in progress.  Prefer checking SshChannelReady() on a returned
+       handle.
+
+   INPUTS
+       s    - authenticated SSHSession.
+       tags - SSHA_Term / SSHA_Cols / SSHA_Rows / SSHA_Command /
+              SSHA_Subsystem.  See amissh.library/tags.
+
+   RESULT
+       ch - SSHChannel pointer, or NULL on failure.
+
+   SEE ALSO
+       SshChannelReady(), SshChannelRead(), SshChannelWrite()
+
+
+amissh.library/SshChannelRead                 amissh.library/SshChannelRead
+
+   NAME
+       SshChannelRead -- Read stdout channel data.  (V1)
+
+   SYNOPSIS
+       n = SshChannelRead(ch, buffer, len);
+       D0                  A0   A1      D0
+
+       LONG SshChannelRead(struct SSHChannel *ch, APTR buffer, LONG len);
+
+   FUNCTION
+       Copies up to len bytes of channel data (SSH_MSG_CHANNEL_DATA) into
+       buffer.  Does not WaitSelect; returns SSHERR_WOULDBLOCK when no
+       data is buffered — call SshProcess() after socket readiness.
+
+   INPUTS
+       ch     - open SSHChannel.
+       buffer - destination buffer.
+       len    - maximum bytes to read (>0).
+
+   RESULT
+       n - bytes read (>0), or SSHERR_* (including SSHERR_WOULDBLOCK).
+
+   SEE ALSO
+       SshChannelReadExt(), SshChannelWrite(), SshProcess()
+
+
+amissh.library/SshChannelReadExt           amissh.library/SshChannelReadExt
+
+   NAME
+       SshChannelReadExt -- Read extended (stderr) channel data.  (V1)
+
+   SYNOPSIS
+       n = SshChannelReadExt(ch, buffer, len);
+       D0                     A0   A1      D0
+
+       LONG SshChannelReadExt(struct SSHChannel *ch, APTR buffer, LONG len);
+
+   FUNCTION
+       Like SshChannelRead(), but for extended data
+       (SSH_MSG_CHANNEL_EXTENDED_DATA), typically remote stderr.
+
+   INPUTS
+       ch     - open SSHChannel.
+       buffer - destination buffer.
+       len    - maximum bytes to read (>0).
+
+   RESULT
+       n - bytes read (>0), or SSHERR_* (including SSHERR_WOULDBLOCK).
+
+   SEE ALSO
+       SshChannelRead(), SshProcess()
+
+
+amissh.library/SshChannelWrite               amissh.library/SshChannelWrite
+
+   NAME
+       SshChannelWrite -- Write data to the channel.  (V1)
+
+   SYNOPSIS
+       n = SshChannelWrite(ch, buffer, len);
+       D0                   A0   A1      D0
+
+       LONG SshChannelWrite(struct SSHChannel *ch, APTR buffer, LONG len);
+
+   FUNCTION
+       Queues len bytes for SSH_MSG_CHANNEL_DATA.  May return
+       SSHERR_WOULDBLOCK when the remote window or local output queue
+       cannot accept more yet — WaitSelect for write if SshWantWrite(),
+       call SshProcess(), and retry.
+
+   INPUTS
+       ch     - open SSHChannel.
+       buffer - source buffer.
+       len    - byte count (>=0).
+
+   RESULT
+       n - len on success, or SSHERR_* on failure / would-block.
+
+   SEE ALSO
+       SshChannelRead(), SshWantWrite(), SshProcess()
+
+
+amissh.library/SshChannelSendEOF           amissh.library/SshChannelSendEOF
+
+   NAME
+       SshChannelSendEOF -- Signal end-of-file on the channel.  (V1)
+
+   SYNOPSIS
+       rc = SshChannelSendEOF(ch);
+       D0                      A0
+
+       LONG SshChannelSendEOF(struct SSHChannel *ch);
+
+   FUNCTION
+       Sends SSH_MSG_CHANNEL_EOF.  Further SshChannelWrite() calls should
+       not be made.  The peer may still send data until it EOFs/closes.
+
+   INPUTS
+       ch - open SSHChannel.
+
+   RESULT
+       rc - SSHERR_OK or another SSHERR_*.
+
+   SEE ALSO
+       SshChannelClose(), SshChannelExitStatus()
+
+
+amissh.library/SshChannelClose               amissh.library/SshChannelClose
+
+   NAME
+       SshChannelClose -- Close a channel and free its handle.  (V1)
+
+   SYNOPSIS
+       rc = SshChannelClose(ch);
+       D0                    A0
+
+       LONG SshChannelClose(struct SSHChannel *ch);
+
+   FUNCTION
+       Sends SSH_MSG_CHANNEL_CLOSE (as needed) and frees the SSHChannel
+       wrapper.  Do not use ch after this call.
+
+   INPUTS
+       ch - SSHChannel from SshChannelOpenA().
+
+   RESULT
+       rc - SSHERR_OK or another SSHERR_*.
+
+   SEE ALSO
+       SshChannelSendEOF(), SshClose()
+
+
+amissh.library/SshChannelExitStatus     amissh.library/SshChannelExitStatus
+
+   NAME
+       SshChannelExitStatus -- Remote exit status if known.  (V1)
+
+   SYNOPSIS
+       st = SshChannelExitStatus(ch);
+       D0                         A0
+
+       LONG SshChannelExitStatus(struct SSHChannel *ch);
+
+   FUNCTION
+       Returns the exit-status from a channel request once received, or
+       -1 if unknown / unavailable.
+
+   INPUTS
+       ch - SSHChannel.
+
+   RESULT
+       st - exit status, or -1.
+
+   SEE ALSO
+       SshChannelClose()
+
+
+amissh.library/SshChannelWindowChange amissh.library/SshChannelWindowChange
+
+   NAME
+       SshChannelWindowChange -- Notify pty of a new terminal size.  (V1)
+
+   SYNOPSIS
+       rc = SshChannelWindowChange(ch, cols, rows);
+       D0                           A0  D0    D1
+
+       LONG SshChannelWindowChange(struct SSHChannel *ch, ULONG cols,
+           ULONG rows);
+
+   FUNCTION
+       Sends a window-change channel request for an interactive pty
+       session.  Call when the local console is resized.
+
+   INPUTS
+       ch   - SSHChannel opened with SSHA_Term.
+       cols - new column count.
+       rows - new row count.
+
+   RESULT
+       rc - SSHERR_OK or another SSHERR_*.
+
+   SEE ALSO
+       SshChannelOpenA(), SSHA_Cols, SSHA_Rows
+
+
+amissh.library/SshGetErrorString           amissh.library/SshGetErrorString
+
+   NAME
+       SshGetErrorString -- English text for an SSHERR_* code.  (V1)
+
+   SYNOPSIS
+       s = SshGetErrorString(code);
+       D0                     D0
+
+       STRPTR SshGetErrorString(LONG code);
+
+   FUNCTION
+       Returns a pointer to a static NUL-terminated string describing
+       code.  Do not free or modify the string.
+
+   INPUTS
+       code - SSHERR_* value (or other LONG).
+
+   RESULT
+       s - static C string (never NULL in normal use).
+
+   SEE ALSO
+       amissh.library/errors
+
+
+amissh.library/SshHostKeyFingerprint   amissh.library/SshHostKeyFingerprint
+
+   NAME
+       SshHostKeyFingerprint -- SHA256 fingerprint of the server host key.  (V1)
+
+   SYNOPSIS
+       rc = SshHostKeyFingerprint(s, out, olen);
+       D0                          A0  A1   D0
+
+       LONG SshHostKeyFingerprint(struct SSHSession *s, STRPTR out,
+           ULONG olen);
+
+   FUNCTION
+       Formats the peer host key fingerprint into out (OpenSSH-style
+       SHA256 presentation).  Valid after KEX has produced a host key
+       (during/after SshConnect).  Useful when prompting the user about
+       an unknown host before SshKnownHostsAdd().
+
+   INPUTS
+       s    - SSHSession with a negotiated host key.
+       out  - caller buffer for the fingerprint string.
+       olen - size of out in bytes.
+
+   RESULT
+       rc - SSHERR_OK, or SSHERR_FAIL if unavailable / buffer too small.
+
+   SEE ALSO
+       SshKnownHostsAdd(), SshConnect()
+
+
+amissh.library/SshKnownHostsAdd             amissh.library/SshKnownHostsAdd
+
+   NAME
+       SshKnownHostsAdd -- Append the peer host key to known_hosts.  (V1)
+
+   SYNOPSIS
+       rc = SshKnownHostsAdd(s);
+       D0                     A0
+
+       LONG SshKnownHostsAdd(struct SSHSession *s);
+
+   FUNCTION
+       Appends the current peer host key to the session known_hosts file
+       (SSHA_KnownHosts or ENVARC:ssh/known_hosts).  Call after the user
+       accepts an unknown host key fingerprint.
+
+   INPUTS
+       s - SSHSession with a negotiated host key.
+
+   RESULT
+       rc - SSHERR_OK, or SSHERR_FAIL on I/O / missing host key.
+
+   SEE ALSO
+       SshHostKeyFingerprint(), SSHA_KnownHosts
+
+
+amissh.library/SshChannelReady               amissh.library/SshChannelReady
+
+   NAME
+       SshChannelReady -- True when a channel open has completed.  (V1)
+
+   SYNOPSIS
+       r = SshChannelReady(ch);
+       D0                   A0
+
+       LONG SshChannelReady(struct SSHChannel *ch);
+
+   FUNCTION
+       Returns non-zero when the channel is open and ready for
+       read/write.  After SshChannelOpenA(), poll this while pumping
+       SshProcess() until true (or an error ends the session).
+
+   INPUTS
+       ch - SSHChannel from SshChannelOpenA().
+
+   RESULT
+       r - non-zero if ready, else 0.
+
+   SEE ALSO
+       SshChannelOpenA(), SshProcess()
+
