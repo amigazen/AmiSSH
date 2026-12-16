@@ -35,7 +35,8 @@
 #include "core/sftp.h"
 #include "amissh_sftp_io.h"
 
-#define TEMPLATE "HOST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K," \
+/* P=PORT=-P: keywords are case-insensitive, so -P and -p both work. */
+#define TEMPLATE "HOST/A,-P=PORT/K/N,L=USER/K,I=IDENTITY/K," \
                  "K=KNOWNHOSTS/K,V=VERBOSE/S,B=BATCH/K"
 
 enum { A_HOST, A_PORT, A_USER, A_ID, A_KH, A_VERBOSE, A_BATCH, A_N };

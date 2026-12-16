@@ -120,7 +120,7 @@ RT_OBJS = $(OBJDIR)/ac_lmath.o $(OBJDIR)/ac_llmath.o \
 
 HDRS = core/ssh.h core/buf.h core/sys.h \
        core/keyfile.h core/sftp.h crypto/ssh_crypto.h \
-       plat/plat.h plat/con_clip.h term/vtfilter.h \
+       plat/plat.h plat/con_clip.h plat/dest.h term/vtfilter.h \
        include/libraries/amissh.h lib/amissh_funcs.h \
        private/amisshbase.h private/assh_internal.h
 

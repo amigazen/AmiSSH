@@ -4,7 +4,7 @@
  *
  * plat_amiga.c - AmigaOS 3.x front end and platform layer for AmiSSH.
  *
- *   SSH DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K,K=KNOWNHOSTS/K,
+ *   SSH DEST/A,-P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K,K=KNOWNHOSTS/K,
  *       V=VERBOSE/S,REV=REVERSE/S,CMD/F
  *
  *   SSH tim@host.example.com
@@ -45,8 +45,11 @@
 #include "term/vtfilter.h"
 #include "plat.h"
 #include "con_clip.h"
+#include "dest.h"
 
-#define TEMPLATE "DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K," \
+/* P=PORT=-P: ReadArgs matches keywords case-insensitively, so -P and -p
+ * both work (SSH host -p 2222), as does P=2222 and PORT=2222. */
+#define TEMPLATE "DEST/A,P=PORT=-P/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K," \
                  "K=KNOWNHOSTS/K,V=VERBOSE/S,REV=REVERSE/S,CMD/F"
 enum { A_DEST, A_PORT, A_USER, A_ID, A_TERM, A_KH, A_VERBOSE, A_REVERSE,
        A_CMD, A_N };
@@ -634,7 +637,7 @@ ssh_main(void *unused)
     char user[64], host[128], idfile[256];
     const char *dest, *at, *term, *cmd;
     struct ssh_key *keys[3];
-    unsigned long port;
+    unsigned long port, suffix_port;
     int nkeys, rc, i;
     struct ssh *s;
     LONG sock;
@@ -672,7 +675,11 @@ ssh_main(void *unused)
             "SetEnv USER name");
         return RETURN_ERROR;
     }
+    memset(host, 0, sizeof(host));
     strncpy(host, dest, sizeof(host) - 1);
+    /* host:port or [v6]:port; an explicit P=/-P wins */
+    if (dest_split_port(host, &suffix_port) && args[A_PORT] == 0)
+        port = suffix_port;
 
     vt_init(&vt, vt_emit, NULL);
     vt.reverse = reverse_wanted;

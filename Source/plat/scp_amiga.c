@@ -39,7 +39,7 @@
 #include "amissh_sftp_io.h"
 
 #define TEMPLATE "SRC/A/M,DEST/A,R=RECURSIVE/S,P=PRESERVE/S," \
-                 "PORT/K/N,L=USER/K,I=IDENTITY/K,K=KNOWNHOSTS/K,V=VERBOSE/S"
+                 "-P=PORT/K/N,L=USER/K,I=IDENTITY/K,K=KNOWNHOSTS/K,V=VERBOSE/S"
 
 enum {
     A_SRC, A_DEST, A_REC, A_PRES, A_PORT, A_USER, A_ID, A_KH, A_VERBOSE, A_N

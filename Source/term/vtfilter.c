@@ -16,6 +16,8 @@
  *   CSI ?25 h/l            -> CSI " p" / CSI "0 p"  (cursor on/off)
  *   CSI ?1 h/l             -> DECCKM flag for the keymap
  *   CSI ?1049/47/1047 h/l  -> clear the screen (no alternate screen)
+ *   CSI 1/2 K, CSI 1/2/3 J -> built from CUP, K, J and spaces (the console's
+ *                             ED and EL only erase to the end)
  *   CSI t;b r (DECSTBM)    -> track region; IL/DL at the edges to scroll
  *   ESC 7/8, CSI s/u       -> save/restore via CUP (CSI s is aSDSS here)
  *   CSI n d (VPA)          -> CUP n;col
@@ -184,6 +186,60 @@ note_char(struct vt *v)
 {
     if (v->col < v->cols)
         v->col++;
+}
+
+/* console.device ED and EL erase only to the end of display / line
+ * (console.doc: "only to end").  xterm programs also send 1 (to the
+ * cursor) and 2 (all); build those from CUP, K, J and spaces.  The
+ * cursor ends where it started, as in xterm. */
+static void
+erase_line(struct vt *v, unsigned long mode)
+{
+    unsigned long r, c, i;
+
+    r = v->row;
+    c = v->col;
+    if (mode == 0) {
+        put(v, CSI_8);
+        put(v, 'K');
+    } else if (mode == 2 || (mode == 1 && c >= v->cols)) {
+        cup(v, r, 1);
+        put(v, CSI_8);
+        put(v, 'K');
+        cup(v, r, c);
+    } else if (mode == 1) {
+        cup(v, r, 1);
+        for (i = 0; i < c; i++)
+            put(v, ' ');
+        cup(v, r, c);
+    }
+}
+
+static void
+erase_display(struct vt *v, unsigned long mode)
+{
+    unsigned long r, c, i;
+
+    r = v->row;
+    c = v->col;
+    if (mode == 0) {
+        put(v, CSI_8);
+        put(v, 'J');
+    } else if (mode == 2) {
+        cup(v, 1, 1);
+        put(v, CSI_8);
+        put(v, 'J');
+        cup(v, r, c);
+    } else if (mode == 1) {
+        for (i = 1; i < r; i++) {
+            cup(v, i, 1);
+            put(v, CSI_8);
+            put(v, 'K');
+        }
+        cup(v, r, c);
+        erase_line(v, 1);
+    }
+    /* 3 (scrollback) and anything else: nothing to do */
 }
 
 static void
@@ -471,6 +527,8 @@ csi_private(struct vt *v, unsigned char final)
             put(v, 'H');
             put(v, CSI_8);
             put(v, 'J');
+            v->row = 1;
+            v->col = 1;
             break;
         }
     }
@@ -491,7 +549,7 @@ csi_dispatch(struct vt *v, unsigned char final)
         return;                               /* CSI ... SP q etc. */
     switch (final) {
     case '@': case 'A': case 'B': case 'C': case 'D': case 'E': case 'F':
-    case 'H': case 'J': case 'K': case 'L': case 'M': case 'P': case 'S':
+    case 'H': case 'L': case 'M': case 'P': case 'S':
     case 'T': case 'f': case 'Z':
         n = params(v->par, v->plen, p, 4);
         if (p[0] == 0)
@@ -553,6 +611,14 @@ csi_dispatch(struct vt *v, unsigned char final)
         return;
     case 'm':
         sgr(v);
+        return;
+    case 'J':                                 /* ED: console has 0 only */
+    case 'K':                                 /* EL: console has 0 only */
+        params(v->par, v->plen, p, 4);
+        if (final == 'K')
+            erase_line(v, p[0]);
+        else
+            erase_display(v, p[0]);
         return;
     case 'G':
     case '`':                                 /* HPA = CHA */

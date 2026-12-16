@@ -38,8 +38,10 @@
 #include "core/sys.h"
 #include "term/vtfilter.h"
 #include "con_clip.h"
+#include "dest.h"
 
-#define TEMPLATE "DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K," \
+/* P=PORT=-P: keywords are case-insensitive, so -P and -p both work. */
+#define TEMPLATE "DEST/A,-P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K," \
                  "K=KNOWNHOSTS/K,V=VERBOSE/S,REV=REVERSE/S,CMD/F"
 enum { A_DEST, A_PORT, A_USER, A_ID, A_TERM, A_KH, A_VERBOSE, A_REVERSE,
        A_CMD, A_N };
@@ -565,7 +567,7 @@ ssh_main(void *unused)
 {
     char user[64], host[128], idfile[256];
     const char *dest, *at, *term, *cmd;
-    unsigned long port;
+    unsigned long port, suffix_port;
     LONG sock, rc, st;
     int i;
     struct SSHSession *s;
@@ -612,7 +614,11 @@ ssh_main(void *unused)
             "SetEnv USER name");
         return RETURN_ERROR;
     }
+    memset(host, 0, sizeof(host));
     strncpy(host, dest, sizeof(host) - 1);
+    /* host:port or [v6]:port; an explicit P=/-P wins */
+    if (dest_split_port(host, &suffix_port) && args[A_PORT] == 0)
+        port = suffix_port;
 
     vt_init(&vt, vt_emit, NULL);
     vt.reverse = reverse_wanted;

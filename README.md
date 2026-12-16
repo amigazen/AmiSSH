@@ -23,12 +23,14 @@ python3 scripts/lib_emu_test.py            # library API on m68krun + host sshd
 ## Usage (Amiga)
 
 ```
-SSH DEST/A,P=PORT/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K,K=KNOWNHOSTS/K,V=VERBOSE/S,REV=REVERSE/S,CMD/F
+SSH DEST/A,P=PORT=-P/K/N,L=USER/K,I=IDENTITY/K,T=TERM/K,K=KNOWNHOSTS/K,V=VERBOSE/S,REV=REVERSE/S,CMD/F
 ```
 
 ```
-SSH tim@host.example.com          interactive shell in this Shell window
+SSH user@host.example.com          interactive shell in this Shell window
 SSH host P=2222 V                 another port, verbose protocol log
+SSH host -p 2222                  same (-P/-p, P= and PORT= are all accepted)
+SSH user@host:2222                 same (host:port and [v6]:port also work)
 SSH host REV                      reverse video (SGR 7 as the SGR 0 default)
 SSH host CMD uname -a             run one command, output to stdout
 ```
@@ -56,6 +58,15 @@ SSH host CMD uname -a             run one command, output to stdout
   Reverse video is skipped on AUX/serial consoles. Backspace sends
   DEL and Del sends `ESC[3~`. Shift+cursor keys send Page Up/Down and
   Home/End. F1-F10 send xterm codes, and Help sends `ESC[28~`.
+- **Keyboard:** the console does the key mapping. In raw mode CON: converts
+  each key through the keymap of the Shell's window (Input preferences), so
+  `@`, dead keys and AltGr-style characters arrive as Latin-1 bytes. SSH
+  only converts those to UTF-8 for the remote and sends cursor and function
+  keys as xterm codes. A wrong character on a key is a keymap setting, not
+  an SSH setting.
+- **Console quirks:** console.device erases only to the end of line or
+  display, so the filter builds `CSI 1K`, `2K`, `1J` and `2J` itself. This
+  works in plain CON: and in ViNCEd.
 - **Reverse:** `REV` sets text pen 0 on cell pen 1 (`CSI 41;30m`), window
   background pen 1 (`CSI >1m`), homes and erases so the whole window fills,
   then records that as the default with `CSI s` (aSDSS). The session
@@ -121,6 +132,7 @@ sh scripts/host_test.sh        # 12 interop cases against a private OpenSSH sshd
 sh scripts/pty_test.sh         # interactive shell through a pty, ~. escape
 python3 scripts/emu_test.py    # the AC-compiled 68020 code on m68krun against sshd
 cc -std=c89 -o Source/obj-host/vt_test tests/vt_test.c Source/term/vtfilter.c && Source/obj-host/vt_test
+cc -std=c89 -o Source/obj-host/dest_test tests/dest_test.c && Source/obj-host/dest_test
 ```
 
 Both server tests start `/usr/sbin/sshd` as the current user on a high

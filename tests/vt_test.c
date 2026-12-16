@@ -116,6 +116,21 @@ int main(void)
     out_case("altscreen", "\x1b[?1049h", "\x9bH\x9bJ");
     out_case("cha", "\x1b[5G", "\r\x9b" "4C");
     out_case("ech", "\x1b[3X", "\x9b" "3P\x9b" "3@");
+    out_case("el 0", "\x1b[K", "\x9b" "K");
+    out_case("el 0 explicit", "\x1b[0K", "\x9b" "K");
+    out_case("el 2", "\x1b[5;10H\x1b[2K",
+        "\x9b" "5;10H" "\x9b" "5;1H" "\x9b" "K" "\x9b" "5;10H");
+    out_case("el 1", "\x1b[5;4H\x1b[1K",
+        "\x9b" "5;4H" "\x9b" "5;1H" "    " "\x9b" "5;4H");
+    out_case("el 1 at right edge", "\x1b[2;80H\x1b[1K",
+        "\x9b" "2;80H" "\x9b" "2;1H" "\x9b" "K" "\x9b" "2;80H");
+    out_case("ed 0", "\x1b[J", "\x9b" "J");
+    out_case("ed 2", "\x1b[3;4H\x1b[2J",
+        "\x9b" "3;4H" "\x9b" "1;1H" "\x9b" "J" "\x9b" "3;4H");
+    out_case("ed 1", "\x1b[3;4H\x1b[1J",
+        "\x9b" "3;4H" "\x9b" "1;1H" "\x9b" "K" "\x9b" "2;1H" "\x9b" "K"
+        "\x9b" "3;4H" "\x9b" "3;1H" "    " "\x9b" "3;4H");
+    out_case("ed 3 dropped", "\x1b[3J", "");
     out_case("decstbm", "\x1b[1;20r", "\x9b" "1;1H");
     out_case("vpa", "\x1b[10d", "\x9b" "10;1H");
     out_case("csi s save", "\x1b[10;5H\x1b[sX", "\x9b" "10;5HX");
